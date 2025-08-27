@@ -26,6 +26,7 @@ export class HttpChannel extends Channel {
 
       // любой не-OK статус трактуем как недоступность
       this.setState("unavailable");
+
       customLogger.warn(
         `[HttpChannel:${ID}] health HTTP ${res.status} -> unavailable`
       );
@@ -34,11 +35,10 @@ export class HttpChannel extends Channel {
       const error = toError(err);
 
       this.setState("unavailable");
+
       customLogger.error(
         `[HttpChannel:${ID}] connect network error: ${error.message}`
       );
-
-      // TODO:
       throw new ChannelUnavailableError(ID, "NETWORK");
     }
   }
@@ -60,10 +60,10 @@ export class HttpChannel extends Channel {
       // валим канал только на «транспортные» статусы
       if (res.status === 408 || res.status >= 500) {
         this.setState("unavailable");
+
         customLogger.warn(
           `[HttpChannel:${ID}] HTTP ${res.status} -> unavailable`
         );
-
         throw new ChannelUnavailableError(
           ID,
           res.status === 408 ? "STATUS_408" : "STATUS_5XX"
@@ -80,7 +80,6 @@ export class HttpChannel extends Channel {
       const error = toError(err);
 
       customLogger.error(`[HttpChannel:${ID}] network error: ${error.message}`);
-      // TODO:
       throw new ChannelUnavailableError(ID, "NETWORK");
     }
   }

@@ -52,98 +52,58 @@ export class ChannelManager {
 
     throw new Error("No available channels to connect");
   }
+
+  async request(path: string, options?: RequestInit): Promise<Response> {
+    if (!this.activeChannel) {
+      throw new Error("No active channel");
+    }
+
+    try {
+      // пробуем выполнить запрос через активный канал
+      return await this.activeChannel.request(path, options);
+    } catch (err) {
+      const failed = this.activeChannel;
+      this.activeChannel = null;
+
+      // канал уже внутри себя поставил state = "unavailable"
+      this.unavailableStack.unshift(failed); // кладём в начало очереди реанимации
+      customLogger.warn(
+        `[Manager] Active channel ${failed.getId()} failed during request, moved to failedStack`
+      );
+
+      // пытаемся переключиться на новый и повторить запрос
+      return await this.failover(path, options);
+    }
+  }
+
+  private async failover(
+    path: string,
+    options?: RequestInit,
+    lastError?: Error
+  ): Promise<Response> {
+    while (this.idleStack.length > 0) {
+      const candidate = this.idleStack.pop()!;
+      const id = candidate.getId();
+
+      try {
+        await candidate.connect();
+        this.activeChannel = candidate;
+        customLogger.info(`[Manager] Switched to channel ${id} (failover)`);
+        return await candidate.request(path, options); // повторяем запрос на новом канале
+      } catch (e) {
+        // Кандидат сам пометил себя "unavailable" при неудаче
+        this.unavailableStack.unshift(candidate);
+        customLogger.warn(
+          `[Manager] Candidate ${id} failed during failover → failedStack`
+        );
+        // продолжаем цикл — пробуем следующий из idle
+      }
+    }
+
+    // На этом этапе idle пуст → ручной/плановый health-check займёмся позже
+    customLogger.error(
+      "[Manager] Failover exhausted: all idle channels failed"
+    );
+    throw lastError ?? new Error("All channels are unavailable");
+  }
 }
-
-// import { Channel } from "./Channel";
-// import { ChannelID } from "./types";
-
-// type Nullable<T> = T | null;
-
-// export class ChannelManager {
-//   private channels: Channel[];
-//   private activeChannel: Nullable<Channel> = null;
-
-//   constructor(channels: Channel[]) {
-//     this.channels = this.channels = channels.sort(
-//       (a, b) => a.getPriority() - b.getPriority()
-//     );
-//   }
-
-//   async init(): Promise<void> {
-//     for (const channel of this.channels) {
-//       if (channel.getState() === "idle") {
-//         try {
-//           await channel.connect();
-//           this.activeChannel = channel;
-//           console.log(`[Manager] Connected to channel: ${channel.getId()}`);
-//           return;
-//         } catch (error) {
-//           console.warn(
-//             `[Manager] Failed to connect to ${channel.getId()}:`,
-//             error
-//           );
-//         }
-//       }
-//     }
-
-//     throw new Error("No available channels to connect");
-//   }
-
-//   getChannels(): Channel[] {
-//     return this.channels;
-//   }
-
-//   async makeActive(channelId: ChannelID) {
-//     // const next = this.channels.find((cannel) => cannel.getId() === channelId);
-//     // if (!next) {
-//     //   throw new Error(`Channel with id=${channelId} not found`);
-//     // }
-//     // const activeChannelID = this.activeChannel?.getId();
-//     // if (activeChannelID === channelId) {
-//     //   console.log(`[Manager] Channel ${channelId} is already active`);
-//     //   return;
-//     // }
-//     // if (this.activeChannel) {
-//     //   await this.activeChannel.disconnect();
-//     // }
-//     // try {
-//     //   await next.connect();
-//     //   this.activeChannel = next;
-//     //   console.log(`[Manager] Channel ${channelId} is now active`);
-//     // } catch (error) {
-//     //   next.setState("unavailable");
-//     //   console.error(
-//     //     `[Manager] Failed to activate channel ${channelId}, marked unavailable`
-//     //   );
-//     // }
-//   }
-
-//   forceFail(channelId: ChannelID) {
-//     // const channel = this.channels.find(
-//     //   (cannel) => cannel.getId() === channelId
-//     // );
-//     // if (!channel) {
-//     //   console.warn(`[Manager] Channel ${channelId} not found`);
-//     //   return;
-//     // }
-//     // channel.setState("unavailable");
-//     // console.log(`[Manager] Channel ${channelId} was force failed`);
-//     // if (this.activeChannel?.getId() === channelId) {
-//     //   this.activeChannel = null;
-//     //   console.log(`[Manager] Active channel ${channelId} is now null`);
-//     // }
-//   }
-
-//   // revive(channelId: ChannelID) {}
-
-//   // getActiveChannel(): Channel {}
-
-//   // request(path, options) {}
-// }
-
-// // скорее всего нам нужно будет хранить несколько структур данных -
-// // одна для отвалившихся каналов чтобы их периодически проверять,
-// // другая для каналов находящихся в idle - из этой стопки брать
-// // новый канал если текущий отвалился, если стопка опустела - пытаться брать
-// // и реанимировать отвалившийся один за другим и только после этого выдавать
-// // ошибку пользователю о том что все каналы недоступны

@@ -4,7 +4,6 @@ import { useEffect, useState } from "react";
 import { ChannelDescriptor } from "../types";
 import { Channel } from "@/services/Channel";
 import { ChannelCard } from "../ChannelCard";
-import { ChannelID } from "@/services/types";
 
 const mapChannels = (channel: Channel): ChannelDescriptor => ({
   id: channel.getId(),
@@ -18,6 +17,7 @@ export const ChannelList = () => {
 
   const getChannels = async () => {
     const manager = await getManager();
+
     setChannels(manager.getChannels().map(mapChannels));
   };
 
@@ -25,16 +25,15 @@ export const ChannelList = () => {
     getChannels();
   }, []);
 
-  const handleMakeActive = async (channelID: ChannelID) => {
-    // const manager = await getManager();
-    // await manager.makeActive(channelID);
-    // setChannels(manager.getChannels().map(mapChannels));
+  const handleRequestOk = async () => {
+    const manager = await getManager();
+    await manager.request("/posts/1"); // пример; путь подбери по активному
   };
 
-  const handleFail = async (channelID: ChannelID) => {
-    // const manager = await getManager();
-    // await manager.forceFail(channelID);
-    // setChannels(manager.getChannels().map(mapChannels));
+  const handleRequestErr = async () => {
+    const manager = await getManager();
+    // 4xx для проверки «канал жив, failover не нужен»
+    await manager.request("/status/404");
   };
 
   return (
@@ -45,8 +44,8 @@ export const ChannelList = () => {
           <ChannelCard
             key={channel.id}
             channel={channel}
-            onMakeActive={handleMakeActive}
-            onFail={handleFail}
+            onRequestOk={handleRequestOk}
+            onRequestErr={handleRequestErr}
           />
         ))}
       </div>

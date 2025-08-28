@@ -1,15 +1,28 @@
 "use client";
-import { ChannelCard } from "../ChannelCard";
-import { ActiveChannel } from "../ActiveChannel";
-import { Logs } from "../Logs";
+
+// ui/ChannelGrid.tsx (фрагмент)
+import { useState } from "react";
+import { HttpChannel, ReqPath, WsChannel } from "@/services/Channels";
 import { useChannelManager } from "../useChannelManager";
-import { HttpChannel, WsChannel } from "@/services/Channels";
+import { ActiveChannel } from "../ActiveChannel";
+import { ChannelCard } from "../ChannelCard";
+
+const PATH: ReqPath = "/"; // поставь свой путь
+
+// id: "jsonplaceholder.typicode.com",
+// url: "https://jsonplaceholder.typicode.com",
+// priority: 1,
 
 const channels = [
   new HttpChannel({
     id: "http-1",
     url: "https://api.example.com",
     defaultHeaders: { Accept: "application/json" },
+  }),
+  new HttpChannel({
+    id: "jsonplaceholder.typicode.com",
+    url: "https://jsonplaceholder.typicode.com",
+    defaultHeaders: {},
   }),
   new WsChannel({ id: "ws-1", url: "wss://ws.example.com" }),
   new HttpChannel({
@@ -20,32 +33,101 @@ const channels = [
 ];
 
 export const ChannelManagerUI = () => {
-  const { manager, snapshot } = useChannelManager(channels);
+  const { manager, snapshot, busy, probingId, requestingId } =
+    useChannelManager(channels);
+  const [btnBusy, setBtnBusy] = useState(false);
 
-  if (!snapshot) return <div>Загрузка…</div>;
+  const handleGlobalRequest = async () => {
+    if (btnBusy) return;
+    setBtnBusy(true);
+    try {
+      await manager.request(PATH);
+      // снапшот и индикаторы обновятся из событий менеджера
+    } catch (e) {
+      // опционально: тост/лог
+      console.warn(e);
+    } finally {
+      setBtnBusy(false);
+    }
+  };
+
+  const activeId = snapshot.active?.id ?? null;
 
   return (
     <div className="space-y-4 p-4">
-      <div className="flex items-end justify-between">
-        <h2 className="text-xl font-semibold tracking-tight">Каналы связи</h2>
-        <span className="text-xs text-gray-500">
-          обновлено {new Date(snapshot.timestamp).toLocaleString()}
-        </span>
+      <div className="flex items-center justify-between">
+        <div className="space-y-4">
+          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+            Каналы связи
+          </h2>
+
+          <span className="text-xs text-gray-500">
+            обновлено {new Date(snapshot.timestamp).toLocaleString()}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleGlobalRequest}
+          disabled={btnBusy}
+          className={[
+            "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-sm ring-1 transition",
+            "bg-gray-50 text-gray-800 ring-gray-300 hover:bg-gray-100",
+            "dark:bg-zinc-800 dark:text-gray-100 dark:ring-zinc-700 dark:hover:bg-zinc-700",
+            btnBusy ? "opacity-70 cursor-not-allowed" : "cursor-pointer",
+          ].join(" ")}
+        >
+          {btnBusy ? (
+            <>
+              <svg
+                className="h-4 w-4 animate-spin"
+                viewBox="0 0 24 24"
+                fill="none"
+              >
+                <circle
+                  cx="12"
+                  cy="12"
+                  r="10"
+                  stroke="currentColor"
+                  strokeWidth="3"
+                  opacity="0.25"
+                />
+                <path
+                  d="M22 12a10 10 0 0 1-10 10"
+                  stroke="currentColor"
+                  strokeWidth="3"
+                />
+              </svg>
+              выполняю запрос
+            </>
+          ) : (
+            <>
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M5 12h14M12 5l7 7-7 7"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+              сделать запрос
+            </>
+          )}
+        </button>
       </div>
 
       <ActiveChannel channel={snapshot.active} />
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {snapshot.items.map((channel) => (
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {snapshot.items.map((it) => (
           <ChannelCard
-            key={channel.id}
-            channel={channel}
-            isActive={!!snapshot.active}
+            key={String(it.id)}
+            channel={it}
+            isActive={activeId === it.id}
+            isLoading={busy && (requestingId === it.id || probingId === it.id)}
           />
         ))}
       </div>
-
-      <Logs />
     </div>
   );
 };

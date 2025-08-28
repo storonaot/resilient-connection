@@ -1,9 +1,11 @@
 import { Nullable } from "@/arch/services/types";
 import { ChannelUnavailableError } from "./ChannelUnavailableError";
 
+// export type ChannelID = string | number;
 export type ChannelID = string | number;
+
 export type ChannelState = "idle" | "connected" | "unavailable";
-type ChannelKind = "ws" | "http";
+export type ChannelKind = "ws" | "http";
 
 type ChannelOptions = {
   id: ChannelID;
@@ -16,24 +18,61 @@ interface HttpChannelOptions extends ChannelOptions {
 interface WsChannelOptions extends ChannelOptions {}
 
 export abstract class Channel {
+  // задаётся в наследнике: readonly kind = 'http' | 'ws'
   abstract readonly kind: ChannelKind;
-  protected id: ChannelID;
-  protected state: ChannelState = "idle";
-  // TODO: проверять url тайпскриптом для разных типов каналов
-  protected url: string;
 
-  protected lastOkAt?: number;
-  protected lastLatencyMs?: number;
-  protected lastFailAt?: number;
+  // приватные хранилища
+  private readonly _id: ChannelID;
+  private readonly _url: string;
+
+  protected _state: ChannelState = "idle";
+  private _lastOkAt?: number;
+  private _lastLatencyMs?: number;
+  private _lastFailAt?: number;
 
   constructor(options: ChannelOptions) {
-    this.id = options.id;
-    this.url = options.url;
+    this._id = options.id;
+    this._url = options.url;
   }
 
+  // ===== публичное ЧТЕНИЕ =====
+  get id(): ChannelID {
+    return this._id;
+  } // никто не меняет
+  get url(): string {
+    return this._url;
+  } // никто не меняет
+  get state(): ChannelState {
+    return this._state;
+  } // снаружи — только read
+  get lastOkAt(): number | undefined {
+    return this._lastOkAt;
+  }
+  get lastLatencyMs(): number | undefined {
+    return this._lastLatencyMs;
+  }
+  get lastFailAt(): number | undefined {
+    return this._lastFailAt;
+  }
+
+  // ===== запись только для потомков =====
+  protected set state(v: ChannelState) {
+    this._state = v;
+  }
+  protected set lastOkAt(v: number | undefined) {
+    this._lastOkAt = v;
+  }
+  protected set lastLatencyMs(v: number | undefined) {
+    this._lastLatencyMs = v;
+  }
+  protected set lastFailAt(v: number | undefined) {
+    this._lastFailAt = v;
+  }
+
+  // абстрактные операции
   abstract connect(): Promise<void>;
   abstract disconnect(reason?: string): Promise<void>;
-  // abstract request(): Promise<UnifiedResponse>;
+  // abstract request<T = unknown>(path: string, init?: ReqInit): Promise<T>;
 }
 
 export class HttpChannel extends Channel {

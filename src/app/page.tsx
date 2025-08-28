@@ -1,10 +1,5 @@
-import FailoverLiteDemo from "../GPTSolution";
+import { ChannelManagerUI } from "@/components/ChannelManagerUI";
 
 export default function Home() {
-  return (
-    <div>
-      {/* <ChannelList /> */}
-      <FailoverLiteDemo />
-    </div>
-  );
+  return <ChannelManagerUI />;
 }

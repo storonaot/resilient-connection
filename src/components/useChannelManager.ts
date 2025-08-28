@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChannelManager, ChannelsSnapshot } from "@/services/ChannelManager";
+import {
+  ChannelLogEvent,
+  ChannelManager,
+  ChannelsSnapshot,
+} from "@/services/ChannelManager";
 import { Channel, ChannelID } from "@/services/Channels";
 import { Nullable } from "@/arch/services/types";
 
@@ -18,10 +22,13 @@ export function useChannelManager(channels: Channel[]) {
       lastLatencyMs: c.lastLatencyMs,
     })),
   }));
+  const [logs, setLogs] = useState<ChannelLogEvent[]>([]);
 
   const [busy, setBusy] = useState(false);
   const [probingId, setProbingId] = useState<Nullable<ChannelID>>(null);
   const [requestingId, setRequestingId] = useState<Nullable<ChannelID>>(null);
+
+  const clearLogs = () => setLogs([]);
 
   useEffect(() => {
     const offSnap = manager.on("channels:snapshot", (snapshot) =>
@@ -47,14 +54,20 @@ export function useChannelManager(channels: Channel[]) {
         setRequestingId(null);
       }
     });
+    const offLog = manager.on("channels:log", (ev) => {
+      // prepend: новые сверху, храним последние 200
+      setLogs((prev) => [ev, ...prev].slice(0, 200));
+    });
+
     // сразу спросим снапшот
     manager.emitSnapshot();
 
     return () => {
       offSnap();
       offReq();
+      offLog();
     };
   }, [manager]);
 
-  return { manager, snapshot, busy, probingId, requestingId };
+  return { manager, snapshot, busy, probingId, requestingId, logs, clearLogs };
 }

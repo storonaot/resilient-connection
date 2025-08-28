@@ -7,16 +7,15 @@ import {
   wsCloseToError,
 } from "./errors";
 
-// export type ChannelID = string | number;
 export type ChannelID = string | number;
 
 export type ChannelState = "idle" | "connected" | "unavailable";
 export type ChannelKind = "ws" | "http";
 
-type RecMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+type ReqMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export type ReqInit = {
-  method?: RecMethod;
+  method?: ReqMethod;
   query?: Record<string, string | number | boolean | undefined>;
   headers?: Record<string, string>;
   body?: unknown;
@@ -37,7 +36,6 @@ interface HttpChannelOptions extends ChannelOptions {
 interface WsChannelOptions extends ChannelOptions {}
 
 export abstract class Channel {
-  // задаётся в наследнике: readonly kind = 'http' | 'ws'
   abstract readonly kind: ChannelKind;
 
   // приватные хранилища
@@ -452,8 +450,6 @@ export class WsChannel extends Channel {
       });
 
       // отправляем фрейм
-      debugger;
-
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {

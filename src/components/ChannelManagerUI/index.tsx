@@ -1,18 +1,16 @@
 "use client";
 
-// ui/ChannelGrid.tsx (фрагмент)
 import { useState } from "react";
 import { HttpChannel, ReqPath, WsChannel } from "@/services/Channels";
 import { useChannelManager } from "../useChannelManager";
 import { ActiveChannel } from "../ActiveChannel";
 import { ChannelCard } from "../ChannelCard";
+import { LogPanel } from "../LogPanel";
 
-const PATH: ReqPath = "/"; // поставь свой путь
+const PATH: ReqPath = "/";
 
 const wss1 = "wss://socketsbay.com/wss/v2/1/demo";
 const wss2 = "wss://ws.ifelse.io";
-
-// wss://ws.postman-echo.com/raw или wss://ws.ifelse.io/.
 
 const channels = [
   new WsChannel({ id: "ws-1", url: wss1 }),
@@ -35,7 +33,7 @@ const channels = [
 ];
 
 export const ChannelManagerUI = () => {
-  const { manager, snapshot, busy, probingId, requestingId } =
+  const { manager, snapshot, busy, probingId, requestingId, logs, clearLogs } =
     useChannelManager(channels);
   const [btnBusy, setBtnBusy] = useState(false);
 
@@ -130,6 +128,8 @@ export const ChannelManagerUI = () => {
           />
         ))}
       </div>
+
+      <LogPanel logs={logs} onClear={clearLogs} />
     </div>
   );
 };

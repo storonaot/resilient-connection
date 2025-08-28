@@ -28,19 +28,29 @@ export type ChannelsSnapshot = {
   items: ChannelSnapshotItem[];
 };
 
+type LogLevel = "info" | "warn" | "error";
+type LogPhase = "probe" | "connected" | "fail" | "switch" | "end" | "misc";
+export type ChannelLogEvent = {
+  timeStamp: number;
+  level: LogLevel;
+  message: string;
+  channelId?: ChannelID | null;
+  channelKind?: ChannelKind;
+  channelUrl?: string;
+  phase?: LogPhase;
+  details?: unknown;
+};
+
+type RequestPhase = "start" | "probing" | "connected" | "end";
+type RequestEvent = { phase: RequestPhase; channelId: Nullable<ChannelID> };
+
 type ManagerEvents = {
   "channels:snapshot": ChannelsSnapshot;
   "channels:request": RequestEvent;
+  "channels:log": ChannelLogEvent;
 };
 
-type TryAcrossOptions = {
-  skipId: Nullable<ChannelID>;
-};
-
-type RequestEvent = {
-  phase: "start" | "probing" | "connected" | "end";
-  channelId: Nullable<ChannelID>;
-};
+type TryAcrossOptions = { skipId: Nullable<ChannelID> };
 
 export class ChannelManager extends EventEmitter<ManagerEvents> {
   private channels: ReadonlyArray<Channel> = [];
@@ -56,22 +66,24 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     this.channels = channels.slice();
     Object.freeze(this.channels);
 
-    // валидация: уникальные id
     const seen = new Set<ChannelID>();
-    for (const channel of channels) {
-      const ID: ChannelID = channel.id;
+    for (const ch of channels) {
+      const ID: ChannelID = ch.id;
       if (seen.has(ID)) throw new Error(`Duplicate channel id: ${String(ID)}`);
       seen.add(ID);
-      this.byId.set(ID, channel);
+      this.byId.set(ID, ch);
     }
-
-    this.activeId = null;
   }
 
   async request<T>(path: ReqPath, init?: ReqInit): Promise<T> {
+    const currentActive =
+      this.activeId != null ? this.byId.get(this.activeId)! : null;
+
     this.emitRequest("start", this.activeId);
+    this.log("info", `request start: ${String(path)}`, currentActive);
+
     try {
-      // 1) если активного нет — выбрать по приоритету и выполнить запрос
+      // 1) активного нет — выбираем по приоритету и делаем запрос
       if (this.activeId == null) {
         return await this.tryAcrossChannels<T>(path, init, { skipId: null });
       }
@@ -79,23 +91,35 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       // 2) есть активный — пробуем его
       const active = this.byId.get(this.activeId)!;
       this.emitRequest("connected", active.id);
+      this.log("info", "using active channel", active);
 
       try {
-        return await active.request(path, init);
+        const res = await active.request<T>(path, init);
+        this.log("info", "request ok", active, {
+          latencyMs: active.lastLatencyMs,
+        });
+        return res;
       } catch (error) {
-        if (!isChannelUnavailableError(error)) throw error;
-
-        // транспортный сбой активного → для WS разрываем соединение, снимаем active и пробуем выбрать новый
+        if (!isChannelUnavailableError(error)) {
+          this.log("warn", "business error", active, error);
+          throw error;
+        }
+        // транспортный сбой → фейловер
+        this.log("warn", "transport fail on active → failover", active, error);
         await this.safeWsFailureDisconnect(active);
         this.activeId = null;
         this.emitSnapshot();
 
+        // важно: пропускаем упавший канал в текущем запросе
         return await this.tryAcrossChannels<T>(path, init, {
-          skipId: null,
+          skipId: active.id,
         });
       }
     } finally {
+      const after =
+        this.activeId != null ? this.byId.get(this.activeId)! : null;
       this.emitRequest("end", this.activeId);
+      this.log("info", "request end", after);
     }
   }
 
@@ -104,51 +128,55 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     init?: ReqInit,
     options?: TryAcrossOptions
   ): Promise<T> {
-    for (const channel of this.channels) {
-      if (options?.skipId != null && options?.skipId === channel.id) continue;
+    for (const ch of this.channels) {
+      if (options?.skipId != null && options.skipId === ch.id) continue;
 
-      this.emitRequest("probing", channel.id);
+      this.emitRequest("probing", ch.id);
+      this.log("info", "connect: probing…", ch, undefined, "probe");
 
       try {
-        await channel.connect();
-        this.activeId = channel.id;
-      } catch (err: any) {
-        // подключиться не удалось — считаем как транспортный сбой и идём дальше
-        await this.safeWsFailureDisconnect(channel);
+        await ch.connect(); // активный здесь НЕ назначаем
+        this.log("info", "connect: ok", ch, undefined, "connected");
+      } catch (err) {
+        await this.safeWsFailureDisconnect(ch);
         this.emitSnapshot();
+        this.log("error", "connect: transport fail", ch, err, "fail");
         continue;
       }
 
-      this.emitRequest("connected", channel.id);
+      this.emitRequest("connected", ch.id);
+      this.log("info", "request via channel", ch, { path }, "connected");
 
       try {
-        const data = await channel.request<T>(path, init);
+        const data = await ch.request<T>(path, init);
+        this.activeId = ch.id;
         this.emitSnapshot();
+        this.log("info", "request ok", ch, { latencyMs: ch.lastLatencyMs });
         return data;
       } catch (error) {
-        // 1) бизнес-ошибка — останавливаемся и отдаём её
         if (!isChannelUnavailableError(error)) {
-          this.activeId = channel.id;
-
+          this.activeId = ch.id;
           this.emitSnapshot();
+          this.log("warn", "business error", ch, error, "fail");
           throw error;
         }
-
-        // 2) транспортная ошибка — для WS сигнализируем failure, не назначаем активный и идём дальше
-        await this.safeWsFailureDisconnect(channel);
+        await this.safeWsFailureDisconnect(ch);
         this.emitSnapshot();
+        this.log("error", "request transport fail", ch, error, "fail");
         continue;
       }
     }
+    this.log("error", "no channel available");
     throw new ChannelUnavailableError("NO_CHANNEL");
   }
 
-  private async safeWsFailureDisconnect(currentActive: Channel): Promise<void> {
-    if (currentActive.kind === "ws") {
+  private async safeWsFailureDisconnect(ch: Channel): Promise<void> {
+    if (ch.kind === "ws") {
       try {
-        await currentActive.disconnect?.("failure");
-      } catch {
-        // игнорируем ошибки отключения
+        await ch.disconnect?.("failure");
+        this.log("warn", "ws disconnect(failure)", ch, undefined, "switch");
+      } catch (e) {
+        this.log("warn", "ws disconnect(failure) threw", ch, e, "fail");
       }
     }
   }
@@ -164,21 +192,38 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     this.emit("channels:request", { phase, channelId });
   }
 
-  private buildSnapshot(): ChannelsSnapshot {
-    const items = this.channels.map((channel) => {
-      return {
-        id: channel.id,
-        state: channel.state,
-        kind: channel.kind,
-        lastOkAt: channel.lastOkAt,
-        lastFailAt: channel.lastFailAt,
-        lastLatencyMs: channel.lastLatencyMs,
-      };
+  private log(
+    level: LogLevel,
+    message: string,
+    ch?: Nullable<Channel>,
+    details?: unknown,
+    phase?: LogPhase
+  ) {
+    this.emit("channels:log", {
+      timeStamp: Date.now(),
+      level,
+      message,
+      channelId: ch?.id ?? null,
+      channelKind: ch?.kind,
+      channelUrl: ch?.url,
+      phase: phase ?? "misc",
+      details,
     });
+  }
+
+  private buildSnapshot(): ChannelsSnapshot {
+    const items = this.channels.map((ch) => ({
+      id: ch.id,
+      state: ch.state,
+      kind: ch.kind,
+      lastOkAt: ch.lastOkAt,
+      lastFailAt: ch.lastFailAt,
+      lastLatencyMs: ch.lastLatencyMs,
+    }));
 
     return {
       timestamp: Date.now(),
-      active: this.byId.get(this.activeId!) ?? null,
+      active: this.activeId != null ? this.byId.get(this.activeId)! : null,
       items,
     };
   }

@@ -3,6 +3,7 @@ import { ChannelUnavailableError } from "./ChannelUnavailableError";
 
 export type ChannelID = string | number;
 export type ChannelState = "idle" | "connected" | "unavailable";
+type ChannelKind = "ws" | "http";
 
 type ChannelOptions = {
   id: ChannelID;
@@ -15,6 +16,7 @@ interface HttpChannelOptions extends ChannelOptions {
 interface WsChannelOptions extends ChannelOptions {}
 
 export abstract class Channel {
+  abstract readonly kind: ChannelKind;
   protected id: ChannelID;
   protected state: ChannelState = "idle";
   // TODO: проверять url тайпскриптом для разных типов каналов
@@ -36,6 +38,7 @@ export abstract class Channel {
 
 export class HttpChannel extends Channel {
   private defaultHeaders?: Record<string, string>;
+  readonly kind = "http" as const;
 
   constructor(options: HttpChannelOptions) {
     super(options);
@@ -80,6 +83,7 @@ export class WsChannel extends Channel {
   private socket: Nullable<WebSocket> = null;
   private connecting: Nullable<Promise<void>> = null;
   private closedByUs: boolean = false;
+  readonly kind = "ws" as const;
 
   constructor(options: WsChannelOptions) {
     super(options);

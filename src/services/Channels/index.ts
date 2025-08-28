@@ -29,10 +29,6 @@ export abstract class Channel {
     this.url = options.url;
   }
 
-  setAsActive() {
-    this.state = "connected";
-  }
-
   abstract connect(): Promise<void>;
   abstract disconnect(reason?: string): Promise<void>;
   // abstract request(): Promise<UnifiedResponse>;
@@ -61,42 +57,45 @@ export class HttpChannel extends Channel {
         this.state = "idle";
         this.lastOkAt = Date.now();
         this.lastLatencyMs = latency;
-      } else {
-        this.state = "unavailable";
-        this.lastFailAt = Date.now();
-        throw ChannelUnavailableError.fromResponse(res);
+        return;
       }
+      this.state = "unavailable";
+      this.lastFailAt = Date.now();
+      throw ChannelUnavailableError.fromResponse(res);
     } catch (error) {
       this.state = "unavailable";
       this.lastFailAt = Date.now();
-
       throw ChannelUnavailableError.fromNetwork(error);
     }
   }
 
+  // NOTE: управляемое отключение HTTP — просто вернуть канал в готовность
   async disconnect(): Promise<void> {
     this.state = "idle";
-    return Promise.resolve();
+    return;
   }
 }
 
 export class WsChannel extends Channel {
-  socket: Nullable<WebSocket> = null;
-  connecting: Nullable<Promise<void>> = null;
-  closedByUs: boolean = false;
+  private socket: Nullable<WebSocket> = null;
+  private connecting: Nullable<Promise<void>> = null;
+  private closedByUs: boolean = false;
 
   constructor(options: WsChannelOptions) {
     super(options);
   }
 
   async connect(): Promise<void> {
+    // уже открыт — просто подтверждаем готовность
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.state = "idle";
       return;
     }
 
+    // уже идёт открытие — возвращаем тот же промис
     if (this.connecting) return this.connecting;
 
+    // старт нового соединения
     this.socket = new WebSocket(this.url);
     const started = Date.now();
 
@@ -118,7 +117,7 @@ export class WsChannel extends Channel {
         resolve();
       };
 
-      ws.onerror = (evt) => {
+      ws.onerror = (event) => {
         this.state = "unavailable";
         this.lastFailAt = Date.now();
         cleanup();
@@ -126,19 +125,21 @@ export class WsChannel extends Channel {
         reject(
           new ChannelUnavailableError("WebSocket error", {
             code: "WS_ERROR",
-            cause: evt,
+            cause: event,
           })
         );
       };
 
+      // ВАЖНО: этот onclose действует только во время CONNECTING,
+      // после open он удаляется в cleanup()
       ws.onclose = (event: CloseEvent) => {
-        const closedByUs = this.closedByUs;
+        const byUs = this.closedByUs;
         this.closedByUs = false;
 
         this.socket = null;
         cleanup();
 
-        if (closedByUs) {
+        if (byUs) {
           this.state = "idle"; // нормальное закрытие по нашей инициативе
           resolve(); // не считаем это провалом connect()
         } else {
@@ -160,6 +161,7 @@ export class WsChannel extends Channel {
   async disconnect(
     reason: "switch" | "shutdown" | "failure" = "switch"
   ): Promise<void> {
+    // сокета нет — просто привести базовый статус и выйти
     if (!this.socket) {
       this.state = reason === "failure" ? "unavailable" : "idle";
       this.connecting = null;
@@ -168,27 +170,31 @@ export class WsChannel extends Channel {
     }
 
     const ws = this.socket;
-    const duringConnect = !!this.connecting; // <— ключ
-    const desired: ChannelState = reason === "failure" ? "unavailable" : "idle";
+    const desiredState: ChannelState =
+      reason === "failure" ? "unavailable" : "idle";
 
     // ставим флаг, чтобы connect().onclose мог отличить "мы закрыли"
     this.closedByUs = reason !== "failure";
 
-    if (
-      ws.readyState === WebSocket.OPEN ||
-      ws.readyState === WebSocket.CONNECTING
-    ) {
+    // CASE 1: сокет ещё CONNECTING — не вешаем свой listener,
+    // просто закрываем и ждём промис из connect(),
+    // там onclose сам выставит корректный state (idle/unavailable) и очистит флаг.
+    if (ws.readyState === WebSocket.CONNECTING) {
+      try {
+        ws.close(1000, reason);
+      } catch {}
+      if (this.connecting) await this.connecting;
+      return;
+    }
+
+    // CASE 2: сокет OPEN — вешаем одноразовый listener и ждём close.
+    if (ws.readyState === WebSocket.OPEN) {
       await new Promise<void>((resolve) => {
         const onClose = () => {
-          // общий клинап
           this.socket = null;
           this.connecting = null;
-
-          // если НЕ во время connect(), именно здесь выставляем состояние и сбрасываем флаг
-          if (!duringConnect) {
-            this.state = desired;
-            this.closedByUs = false;
-          }
+          this.state = desiredState; // ставим state здесь (после OPEN cleanup-а нет)
+          this.closedByUs = false;
           resolve();
         };
 
@@ -196,16 +202,16 @@ export class WsChannel extends Channel {
         try {
           ws.close(1000, reason);
         } catch {
-          onClose();
+          onClose(); // синхронное исключение — считаем закрытым
         }
       });
       return;
     }
 
-    // CLOSING / CLOSED — уже закрывается/закрыт: подчиститься и выставить статус
+    // CASE 3: CLOSING/CLOSED — подчиститься и выставить статус
     this.socket = null;
     this.connecting = null;
-    this.state = desired;
+    this.state = desiredState;
     this.closedByUs = false;
   }
 }

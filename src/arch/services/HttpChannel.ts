@@ -80,6 +80,7 @@ export class HttpChannel extends Channel {
       const error = toError(err);
 
       customLogger.error(`[HttpChannel:${ID}] network error: ${error.message}`);
+
       throw new ChannelUnavailableError(ID, "NETWORK");
     }
   }

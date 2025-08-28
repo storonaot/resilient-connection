@@ -1,9 +1,10 @@
-import { ChannelList } from "@/components/ChannelList";
+import FailoverLiteDemo from "../GPTSolution";
 
 export default function Home() {
   return (
     <div>
-      <ChannelList />
+      {/* <ChannelList /> */}
+      <FailoverLiteDemo />
     </div>
   );
 }

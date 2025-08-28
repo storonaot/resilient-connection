@@ -1,4 +1,4 @@
-import { ChannelID, ChannelState } from "@/services/types";
+import { ChannelID, ChannelState } from "@/arch/services/types";
 
 export interface ChannelDescriptor {
   id: ChannelID;

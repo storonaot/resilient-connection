@@ -1,7 +1,20 @@
 import { Channel } from "./Channel";
+import {
+  ChannelUnavailableError,
+  ErrorReason,
+} from "./ChannelUnavailableError";
+import { EventEmitter } from "./EventEmitter";
 import { ChannelID, Nullable } from "./types";
 
+type ManagerEvents = {
+  connecting: { id: ChannelID };
+  activeChanged: { id: ChannelID; prev: Nullable<ChannelID> };
+  channelUnavailable: { id: ChannelID; reason: ErrorReason };
+  initFailed: { message: string };
+};
+
 export class ChannelManager {
+  private emitter = new EventEmitter();
   private channelsMap = new Map<ChannelID, Channel>();
   private idleQueue: ChannelID[] = []; // кандидаты по приоритету
   private unavailableQueue: ChannelID[] = []; // упавшие
@@ -34,19 +47,54 @@ export class ChannelManager {
       const candidateID = this.idleQueue.shift()!; // снимаем кандидата из головы
       const candidate = this.channelsMap.get(candidateID)!;
 
+      this.emit("connecting", { id: candidateID });
+
       try {
         await candidate.connect();
+        const prev = this.activeId;
         this.activeId = candidateID;
         this.isInitialized = true;
+        this.emit("activeChanged", { id: candidateID, prev });
         return;
-      } catch {
+      } catch (error) {
+        const reason: ErrorReason =
+          error instanceof ChannelUnavailableError
+            ? error.reason
+            : "HEALTHCHECK";
+
         if (!this.unavailableQueue.includes(candidateID)) {
           this.unavailableQueue.push(candidateID);
         }
+        this.emit("channelUnavailable", {
+          id: candidateID,
+          reason,
+        });
       }
     }
 
-    // не нашли ни одного рабочего; оставляем isInitialized = false
+    this.emit("initFailed", { message: "No available channels to connect" });
     throw new Error("No available channels to connect");
+  }
+
+  on<K extends keyof ManagerEvents>(
+    event: K,
+    handler: (p: ManagerEvents[K]) => void
+  ) {
+    this.emitter.on(String(event), handler as (p: unknown) => void);
+    return () => this.off(event, handler);
+  }
+
+  off<K extends keyof ManagerEvents>(
+    event: K,
+    handler: (p: ManagerEvents[K]) => void
+  ) {
+    this.emitter.off(String(event), handler as (p: unknown) => void);
+  }
+
+  private emit<K extends keyof ManagerEvents>(
+    event: K,
+    payload: ManagerEvents[K]
+  ) {
+    this.emitter.emit(String(event), payload as unknown);
   }
 }

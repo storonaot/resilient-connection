@@ -2,7 +2,7 @@
 
 import { FC } from "react";
 import { ChannelDescriptor } from "../types";
-import { ChannelID } from "@/services/types";
+import { ChannelID } from "@/arch/services/types";
 
 type ChannelCardProps = {
   channel: ChannelDescriptor;

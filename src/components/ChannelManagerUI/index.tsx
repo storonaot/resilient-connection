@@ -9,11 +9,14 @@ import { ChannelCard } from "../ChannelCard";
 
 const PATH: ReqPath = "/"; // поставь свой путь
 
-// id: "jsonplaceholder.typicode.com",
-// url: "https://jsonplaceholder.typicode.com",
-// priority: 1,
+const wss1 = "wss://socketsbay.com/wss/v2/1/demo";
+const wss2 = "wss://ws.ifelse.io";
+
+// wss://ws.postman-echo.com/raw или wss://ws.ifelse.io/.
 
 const channels = [
+  new WsChannel({ id: "ws-1", url: wss1 }),
+  new WsChannel({ id: "ws-2", url: wss2 }),
   new HttpChannel({
     id: "http-1",
     url: "https://api.example.com",
@@ -24,7 +27,6 @@ const channels = [
     url: "https://jsonplaceholder.typicode.com",
     defaultHeaders: {},
   }),
-  new WsChannel({ id: "ws-1", url: "wss://ws.example.com" }),
   new HttpChannel({
     id: "http-2",
     url: "https://backup.example.com",
@@ -61,9 +63,9 @@ export const ChannelManagerUI = () => {
             Каналы связи
           </h2>
 
-          <span className="text-xs text-gray-500">
+          {/* <span className="text-xs text-gray-500">
             обновлено {new Date(snapshot.timestamp).toLocaleString()}
-          </span>
+          </span> */}
         </div>
 
         <button

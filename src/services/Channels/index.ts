@@ -239,12 +239,20 @@ export class WsChannel extends Channel {
   private connecting: Nullable<Promise<void>> = null;
   private closedByUs: boolean = false;
   readonly kind = "ws" as const;
+  private seq = 0;
+  private pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: unknown) => void }
+  >();
+  private handlersBoundFor: Nullable<WebSocket> = null;
+  private echoCompat = process.env.NODE_ENV !== "production";
 
   constructor(options: WsChannelOptions) {
     super(options);
   }
 
   async connect(): Promise<void> {
+    debugger;
     // уже открыт — готов
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.state = "idle";
@@ -269,6 +277,8 @@ export class WsChannel extends Channel {
       };
 
       ws.onopen = () => {
+        debugger;
+
         if (settled) return;
         settled = true;
         this.state = "idle";
@@ -279,6 +289,8 @@ export class WsChannel extends Channel {
       };
 
       ws.onerror = (event) => {
+        debugger;
+
         // onerror в браузере малоинформативен, считаем как транспорт при коннекте
         if (settled) return;
         settled = true;
@@ -296,6 +308,8 @@ export class WsChannel extends Channel {
 
       // действует только в фазе CONNECTING (после open снимаем слушатели)
       ws.onclose = (ev: CloseEvent) => {
+        debugger;
+
         if (settled) return;
         const byUs = this.closedByUs;
         this.closedByUs = false; // сбрасываем флаг на всякий
@@ -400,96 +414,137 @@ export class WsChannel extends Channel {
     this.closedByUs = false;
   }
 
-  async request<T = unknown>(_path: string, _init: ReqInit = {}): Promise<T> {
-    // v0: WS не умеет разовые запросы — только стримы.
-    // Сигнализируем менеджеру, что операция не поддерживается,
-    // но канал при этом не "упал".
-    throw new ChannelUnavailableError("WS request is not supported", {
-      code: "UNSUPPORTED_OPERATION",
+  async request<T = unknown>(path: string, init: ReqInit = {}): Promise<T> {
+    // гарантируем соединение
+    await this.connect();
+    const ws = this.socket!;
+    this.bindWsHandlers(ws);
+
+    const id = ++this.seq;
+
+    const started = Date.now();
+    const frame = {
+      type: "request",
+      id,
+      path,
+      payload: init.body ?? null,
+    };
+
+    return new Promise<T>((resolve, reject) => {
+      // регистрируем ожидание ответа
+      this.pending.set(id, {
+        resolve: (data) => {
+          this.lastOkAt = Date.now();
+          this.lastLatencyMs = Date.now() - started;
+          resolve(data as T);
+        },
+        reject: (err) => {
+          // транспорт → помечаем канал недоступным
+          if (err instanceof ChannelUnavailableError) {
+            this.state = "unavailable";
+            this.lastFailAt = Date.now();
+          } else {
+            // бизнес/протокол — канал жив
+            this.lastLatencyMs = Date.now() - started;
+          }
+          reject(err);
+        },
+      });
+
+      // отправляем фрейм
+      debugger;
+
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        // если отправка не удалась — снимаем ожидание и считаем транспортной ошибкой
+        this.pending.delete(id);
+        this.state = "unavailable";
+        this.lastFailAt = Date.now();
+        reject(
+          new ChannelUnavailableError("WS_SEND", {
+            code: "WS_CONNECT",
+            cause: e,
+          })
+        );
+      }
     });
   }
+
+  private bindWsHandlers(ws: WebSocket) {
+    if (this.handlersBoundFor === ws) return;
+    // снять с прошлого сокета, если нужно
+    if (this.handlersBoundFor) {
+      this.handlersBoundFor.removeEventListener("message", this.onMessage);
+      this.handlersBoundFor.removeEventListener("close", this.onClose);
+    }
+    ws.addEventListener("message", this.onMessage);
+    ws.addEventListener("close", this.onClose);
+    this.handlersBoundFor = ws;
+  }
+
+  private onMessage = (ev: MessageEvent) => {
+    let msg: any;
+    try {
+      const raw =
+        typeof ev.data === "string" ? ev.data : ev.data?.toString?.() ?? "";
+      msg = JSON.parse(raw);
+    } catch {
+      return; // мусор — игнор
+    }
+
+    // 1) наш основной протокол: response
+    if (msg && msg.type === "response" && typeof msg.id === "number") {
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+
+      if (msg.ok) {
+        entry.resolve(msg.data);
+      } else {
+        const err = new Error(msg.error?.message ?? "WS RPC error");
+        (err as any).status = msg.status;
+        entry.reject(err);
+      }
+      return;
+    }
+
+    // 2) dev echo-совместимость (можно отключить, если не нужна)
+    if (
+      this.echoCompat &&
+      msg &&
+      msg.type === "request" &&
+      typeof msg.id === "number"
+    ) {
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      entry.resolve(msg.payload ?? msg.data ?? msg);
+      return;
+    }
+
+    // всё остальное — игнор
+  };
+
+  private onClose = (ev: CloseEvent) => {
+    // классифицируем закрытие
+    const err = wsCloseToError(ev); // вернёт ChannelUnavailableError для «транспорта» или null для policy/protocol/1000
+    const pendings = Array.from(this.pending.values());
+    this.pending.clear();
+
+    if (err) {
+      this.state = "unavailable";
+      this.lastFailAt = Date.now();
+      pendings.forEach((p) => p.reject(err));
+    } else {
+      // policy/protocol/нормальное закрытие — считаем как бизнес-ошибку для висящих запросов
+      const e = new Error(`WS closed: ${ev.code}`);
+      (e as any).wsCode = ev.code;
+      pendings.forEach((p) => p.reject(e));
+      this.state = "idle";
+    }
+
+    this.socket = null;
+    this.handlersBoundFor = null;
+  };
 }
-
-// Мини-JSON-RPC по сокету: отправляем {type:'request', id, method, path, query, headers, body}, ждём {type:'response', id, ok, status, data|error, code?}.
-
-// // в WsChannel
-// private nextReqId = 1;
-// private pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void; timer?: any }>();
-// private runtimeHandlersInstalled = false;
-
-// private installRuntimeHandlers(ws: WebSocket) {
-//   if (this.runtimeHandlersInstalled) return;
-//   this.runtimeHandlersInstalled = true;
-
-//   ws.addEventListener('message', (evt) => {
-//     let msg: any;
-//     try { msg = typeof evt.data === 'string' ? JSON.parse(evt.data) : evt.data; }
-//     catch { return; }
-
-//     if (!msg || msg.type !== 'response' || typeof msg.id !== 'number') return;
-//     const entry = this.pending.get(msg.id);
-//     if (!entry) return;
-//     this.pending.delete(msg.id);
-//     if (entry.timer) clearTimeout(entry.timer);
-
-//     if (msg.ok) {
-//       entry.resolve(msg.data);
-//     } else {
-//       entry.reject(new ChannelUnavailableError(msg.error?.message ?? 'WS response error', {
-//         status: typeof msg.status === 'number' ? msg.status : undefined,
-//         code: typeof msg.code === 'string' ? msg.code : (typeof msg.status === 'number' ? `HTTP_${msg.status}` : 'WS_RESPONSE_ERROR'),
-//         cause: msg,
-//       }));
-//     }
-//   });
-
-//   // если сокет упал — реджектим все незавершённые запросы
-//   ws.addEventListener('close', () => {
-//     for (const [id, entry] of this.pending) {
-//       if (entry.timer) clearTimeout(entry.timer);
-//       entry.reject(new ChannelUnavailableError('WebSocket closed', { code: 'WS_CLOSED' }));
-//       this.pending.delete(id);
-//     }
-//     this.runtimeHandlersInstalled = false;
-//   });
-// }
-
-// async request<T = unknown>(path: string, init: ReqInit = {}): Promise<T> {
-//   // гарантируем открытое соединение
-//   await this.connect();
-//   const ws = this.socket!;
-//   this.installRuntimeHandlers(ws);
-
-//   const id = this.nextReqId++;
-//   const payload = {
-//     type: 'request',
-//     id,
-//     method: init.method ?? 'GET',
-//     path,
-//     query: init.query ?? null,
-//     headers: init.headers ?? null,
-//     body: init.body ?? null,
-//   };
-
-//   // (опц.) таймаут RPC — по умолчанию можно не ставить или задать, напр. 10s
-//   const timeoutMs = undefined as number | undefined; // поставь число, если нужно
-
-//   return await new Promise<T>((resolve, reject) => {
-//     const timer = timeoutMs
-//       ? setTimeout(() => {
-//           this.pending.delete(id);
-//           reject(new ChannelUnavailableError('Timeout', { code: 'TIMEOUT' }));
-//         }, timeoutMs)
-//       : undefined;
-
-//     this.pending.set(id, { resolve, reject, timer });
-
-//     try {
-//       ws.send(JSON.stringify(payload));
-//     } catch (e) {
-//       if (timer) clearTimeout(timer);
-//       this.pending.delete(id);
-//       reject(ChannelUnavailableError.fromNetwork(e));
-//     }
-//   });
-// }

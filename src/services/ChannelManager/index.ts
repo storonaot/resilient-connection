@@ -92,7 +92,6 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
 
         return await this.tryAcrossChannels<T>(path, init, {
           skipId: null,
-          // setActiveOnSuccess: true, // найдём нового активного
         });
       }
     } finally {
@@ -127,8 +126,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.emitSnapshot();
         return data;
       } catch (error) {
-        // 1) бизнес-ошибка — останавливаемся и отдаём её (активный канал:
-        //    если setActiveOnSuccess=true — считаем его выбранным даже при бизнес-ошибке)
+        // 1) бизнес-ошибка — останавливаемся и отдаём её
         if (!isChannelUnavailableError(error)) {
           this.activeId = channel.id;
 

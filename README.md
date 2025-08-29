@@ -35,11 +35,6 @@ pnpm test        # однократный прогон (vitest run)
 pnpm test:watch  # watch-режим
 ```
 
-> полезно для таймеров vitest:
->
-> - только ближайший таймер: `await vi.advanceTimersToNextTimerAsync()`
-> - сдвиг на N мс: `await vi.advanceTimersByTimeAsync(N)`
-
 ---
 
 ## что реализовано

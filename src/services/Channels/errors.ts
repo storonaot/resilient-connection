@@ -11,7 +11,8 @@ export type TransportCode =
   | "GATEWAY_TIMEOUT"
   | "WS_CONNECT"
   | "WS_CLOSE"
-  | "WS_PROTOCOL";
+  | "WS_PROTOCOL"
+  | "OFFLINE";
 
 export class ChannelUnavailableError extends Error {
   code?: TransportCode;

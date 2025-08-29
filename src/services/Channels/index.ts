@@ -9,6 +9,10 @@ import {
 
 export type ChannelID = string | number;
 
+export type TransportSignal =
+  | { type: "network-up"; source: "ws" }
+  | { type: "network-down"; source: "ws"; code?: number; wasClean?: boolean };
+
 export type ChannelState = "idle" | "connected" | "unavailable";
 export type ChannelKind = "ws" | "http";
 
@@ -244,6 +248,7 @@ export class WsChannel extends Channel {
   >();
   private handlersBoundFor: Nullable<WebSocket> = null;
   private echoCompat = process.env.NODE_ENV !== "production";
+  public onTransportSignal?: (sig: TransportSignal) => void;
 
   constructor(options: WsChannelOptions) {
     super(options);
@@ -282,6 +287,9 @@ export class WsChannel extends Channel {
         this.state = "idle";
         this.lastOkAt = Date.now();
         this.lastLatencyMs = Date.now() - started;
+
+        this.onTransportSignal?.({ type: "network-up", source: "ws" });
+
         cleanup();
         resolve();
       };
@@ -294,6 +302,9 @@ export class WsChannel extends Channel {
         settled = true;
         this.state = "unavailable";
         this.lastFailAt = Date.now();
+
+        this.onTransportSignal?.({ type: "network-down", source: "ws" });
+
         cleanup();
         this.socket = null;
         reject(
@@ -311,6 +322,23 @@ export class WsChannel extends Channel {
         if (settled) return;
         const byUs = this.closedByUs;
         this.closedByUs = false; // сбрасываем флаг на всякий
+
+        // сигнал «down» при вероятной потере сети
+        const likelyNetworkDown =
+          ev.code === 1006 ||
+          (!ev.wasClean && !byUs) ||
+          (typeof navigator !== "undefined" &&
+            "onLine" in navigator &&
+            !navigator.onLine);
+
+        if (likelyNetworkDown) {
+          this.onTransportSignal?.({
+            type: "network-down",
+            source: "ws",
+            code: ev.code,
+            wasClean: ev.wasClean,
+          });
+        }
 
         // если закрыли мы сами во время коннекта — не считаем ошибкой
         if (byUs) {

@@ -46,11 +46,14 @@ type RequestEvent = { phase: RequestPhase; channelId: Nullable<ChannelID> };
 type HealthPhase = "check" | "ok" | "fail";
 type HealthEvent = { phase: HealthPhase; channelId: ChannelID };
 
+type NetworkEvent = { status: "offline" | "online"; timestamp: number };
+
 type ManagerEvents = {
   "channels:snapshot": ChannelsSnapshot;
   "channels:request": RequestEvent;
   "channels:log": ChannelLogEvent;
   "channels:health": HealthEvent;
+  "channels:network": NetworkEvent;
 };
 
 export class ChannelManager extends EventEmitter<ManagerEvents> {
@@ -65,6 +68,10 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   private recheckTimers = new Map<ChannelID, ReturnType<typeof setTimeout>>();
   private recheckDelays = new Map<ChannelID, number>();
   private readonly recheckCfg = { initialMs: 5000, factor: 2, maxMs: 60000 };
+
+  // офлайн
+  private offline = false;
+  private netListenersAttached = false;
 
   constructor(channels: Channel[]) {
     super();
@@ -81,11 +88,34 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       if (seen.has(ID)) throw new Error(`Duplicate channel id: ${String(ID)}`);
       seen.add(ID);
       this.byId.set(ID, channel);
+
+      // привязываем сигналы для ws если ушли в онлайн
+      if (channel.kind === "ws" && "onTransportSignal" in (channel as any)) {
+        (channel as any).onTransportSignal = (sig: any) => {
+          this.handleWsTransportSignal(sig);
+        };
+      }
     }
+
+    if (typeof navigator !== "undefined" && "onLine" in navigator) {
+      this.offline = !navigator.onLine;
+    }
+
+    if (typeof window !== "undefined" && !this.netListenersAttached) {
+      window.addEventListener("offline", this.onOffline, { passive: true });
+      window.addEventListener("online", this.onOnline, { passive: true });
+      this.netListenersAttached = true;
+    }
+
+    // если стартуем уже оффлайн — сразу оформить состояние
+    if (this.offline) this.goOffline();
   }
 
-  // ✅ заменить тело request() на это (остальные логи/emit оставляем как у тебя)
   async request<T>(path: ReqPath, init?: ReqInit): Promise<T> {
+    if (this.offline) {
+      this.log("warn", "request while OFFLINE");
+      throw new ChannelUnavailableError("OFFLINE", { code: "OFFLINE" });
+    }
     const currentActive =
       this.activeId != null ? this.byId.get(this.activeId)! : null;
 
@@ -299,6 +329,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     const delay = Math.max(0, Math.min(this.recheckCfg.maxMs, base));
 
     this.log("info", `health: schedule in ${delay}ms`, channel);
+    if (this.offline) return;
     const t = setTimeout(() => this.attemptRecheck(channel.id), delay);
     this.recheckTimers.set(channel.id, t);
   }
@@ -316,6 +347,8 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
 
     this.emit("channels:health", { phase: "check", channelId });
     this.log("info", "health: probing…", channel, undefined, "probe");
+
+    if (this.offline) return;
 
     try {
       await channel.connect(); // канал сам обновит свои метрики/состояние
@@ -350,10 +383,19 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   }
 
   private clearRecheck(channelId: ChannelID): void {
-    const timer = this.recheckTimers.get(channelId);
-    if (timer) clearTimeout(timer);
+    const t = this.recheckTimers.get(channelId);
+    if (t) clearTimeout(t);
     this.recheckTimers.delete(channelId);
     this.recheckDelays.delete(channelId);
+  }
+
+  public recheckAllUnavailableNow(): void {
+    for (const it of this.channels) {
+      if (it.state === "unavailable") {
+        this.clearRecheck(it.id);
+        this.scheduleRecheck(it, /* immediate */ true);
+      }
+    }
   }
 
   public async forceFail(channelId: ChannelID): Promise<void> {
@@ -396,6 +438,80 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
           this.log("warn", "force fail: no replacement channel", ch, e, "fail");
         }
       });
+    }
+  }
+
+  private async goOffline(): Promise<void> {
+    if (this.offline) {
+      // уже оффлайн, но если вызвали повторно — просто синхронизируем состояние
+    } else {
+      this.offline = true;
+    }
+
+    const now = Date.now();
+
+    // стоп реаниматора (если он у тебя уже добавлен)
+    if (this.recheckTimers) {
+      for (const t of this.recheckTimers.values()) clearTimeout(t);
+      this.recheckTimers.clear?.();
+      this.recheckDelays.clear?.();
+    }
+
+    // снять активный и закрыть WS (HTTP просто пометим)
+    if (this.activeId != null) {
+      const active = this.byId.get(this.activeId)!;
+      try {
+        await this.safeWsFailureDisconnect(active);
+      } catch {}
+      this.activeId = null;
+    }
+
+    // пометить все каналы как недоступные (визуально понятно «мы оффлайн»)
+    for (const ch of this.channels) {
+      (ch as any).state = "unavailable";
+      (ch as any).lastFailAt = now;
+    }
+
+    // уведомления
+    // this.emit("channels:network", { status: "offline", timestamp: now });
+    this.emitSnapshot();
+    this.log("warn", "network: offline");
+  }
+
+  private async goOnline(): Promise<void> {
+    if (!this.offline) return;
+    this.offline = false;
+
+    const now = Date.now();
+    // this.emit("channels:network", { status: "online", timestamp: now });
+    this.log("info", "network: online");
+
+    // мгновенная перепроверка недоступных
+    this.recheckAllUnavailableNow?.();
+
+    // попытаться сразу выбрать активный (по приоритету)
+    await this.withSelectionLock(async () => {
+      if (this.activeId != null) return;
+      try {
+        await this.pickActive(null); // у тебя этот метод уже есть
+      } catch {
+        // нет доступных — ок, первый же request() пойдёт через перебор
+      }
+    });
+  }
+
+  private onOffline = () => this.goOffline();
+  private onOnline = () => this.goOnline();
+
+  private async handleWsTransportSignal(sig: {
+    type: "network-up" | "network-down";
+    code?: number;
+    wasClean?: boolean;
+  }): Promise<void> {
+    if (sig.type === "network-down") {
+      await this.goOffline();
+    } else {
+      await this.goOnline();
     }
   }
 
@@ -447,9 +563,8 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   }
 }
 
-// нужно предусмотреть кейс когда мы теряем полностью соединение и уходим в оффлайн
 // и таймауты
 // отложенные
-// подхватывать когда мы снова онлайн
+
 // тесты
 // привести в порядок код

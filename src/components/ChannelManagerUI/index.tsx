@@ -13,6 +13,11 @@ const wss1 = "wss://socketsbay.com/wss/v2/1/demo";
 const wss2 = "wss://ws.ifelse.io";
 
 const channels = [
+  new HttpChannel({
+    id: "delay-5",
+    url: "https://httpbingo.org/delay/5",
+    defaultHeaders: {},
+  }),
   new WsChannel({ id: "ws-1", url: wss1 }),
   new WsChannel({ id: "ws-2", url: wss2 }),
   new HttpChannel({
@@ -28,6 +33,11 @@ const channels = [
   new HttpChannel({
     id: "http-2",
     url: "https://backup.example.com",
+    defaultHeaders: {},
+  }),
+  new HttpChannel({
+    id: "delay-3",
+    url: "https://httpbingo.org/delay/3",
     defaultHeaders: {},
   }),
 ];

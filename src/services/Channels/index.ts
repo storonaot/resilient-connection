@@ -23,7 +23,7 @@ export type ReqInit = {
   query?: Record<string, string | number | boolean | undefined>;
   headers?: Record<string, string>;
   body?: unknown;
-  // timeoutMs?: number;
+  timeoutMs?: number;
 };
 
 type ChannelOptions = {
@@ -177,7 +177,7 @@ export class HttpChannel extends Channel {
       if (
         init.body instanceof FormData ||
         init.body instanceof URLSearchParams ||
-        init.body instanceof Blob
+        (typeof Blob !== "undefined" && init.body instanceof Blob)
       ) {
         body = init.body as any; // boundary заголовок поставит рантайм
       } else if (typeof init.body === "string") {
@@ -190,8 +190,22 @@ export class HttpChannel extends Channel {
       }
     }
 
+    const ctrl =
+      typeof AbortController !== "undefined"
+        ? new AbortController()
+        : undefined;
+    let to: ReturnType<typeof setTimeout> | undefined;
+    if (ctrl && init.timeoutMs && init.timeoutMs > 0) {
+      to = setTimeout(() => ctrl.abort(), init.timeoutMs);
+    }
+
     try {
-      const res = await fetch(url.toString(), { method, headers, body });
+      const res = await fetch(url.toString(), {
+        method,
+        headers,
+        body,
+        signal: ctrl?.signal,
+      });
       const latency = Date.now() - started;
       const kind = classifyHttpResponse(res); // "ok" | "transport" | "business"
 
@@ -217,8 +231,6 @@ export class HttpChannel extends Channel {
         throw httpErrorFromResponse(res); // ChannelUnavailableError
       }
 
-      // business-ошибка: канал жив
-      this.lastLatencyMs = latency;
       const text = await res.text().catch(() => "");
       const err = new Error(
         `HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`
@@ -226,12 +238,25 @@ export class HttpChannel extends Channel {
       (err as any).status = res.status;
       throw err;
     } catch (e: any) {
+      // AbortError → TIMEOUT как транспортный сбой
+      if (e?.name === "AbortError") {
+        this.state = "unavailable";
+        this.lastFailAt = Date.now();
+        this.lastLatencyMs = Date.now() - started;
+        throw new ChannelUnavailableError("TIMEOUT", {
+          code: "TIMEOUT",
+          cause: e,
+        });
+      }
+
       // сетевой/низкоуровневый кейс
       if (e instanceof ChannelUnavailableError) throw e;
       this.state = "unavailable";
       this.lastFailAt = Date.now();
       this.lastLatencyMs = Date.now() - started;
       throw httpErrorFromNetwork(e); // ChannelUnavailableError
+    } finally {
+      if (to) clearTimeout(to);
     }
   }
 }
@@ -456,26 +481,43 @@ export class WsChannel extends Channel {
       payload: init.body ?? null,
     };
 
+    const timeoutMs =
+      init.timeoutMs && init.timeoutMs > 0 ? init.timeoutMs : undefined;
+
     return new Promise<T>((resolve, reject) => {
-      // регистрируем ожидание ответа
-      this.pending.set(id, {
-        resolve: (data) => {
-          this.lastOkAt = Date.now();
+      let to: ReturnType<typeof setTimeout> | undefined;
+
+      // [timeout] врапперы, чтобы чистить таймер
+      const settleOk = (data: unknown) => {
+        if (to) clearTimeout(to);
+        this.lastOkAt = Date.now();
+        this.lastLatencyMs = Date.now() - started;
+        resolve(data as T);
+      };
+      const settleErr = (err: unknown) => {
+        if (to) clearTimeout(to);
+        if (err instanceof ChannelUnavailableError) {
+          this.state = "unavailable";
+          this.lastFailAt = Date.now();
+        } else {
           this.lastLatencyMs = Date.now() - started;
-          resolve(data as T);
-        },
-        reject: (err) => {
-          // транспорт → помечаем канал недоступным
-          if (err instanceof ChannelUnavailableError) {
-            this.state = "unavailable";
-            this.lastFailAt = Date.now();
-          } else {
-            // бизнес/протокол — канал жив
-            this.lastLatencyMs = Date.now() - started;
-          }
-          reject(err);
-        },
-      });
+        }
+        reject(err);
+      };
+
+      // регистрируем ожидание ответа
+      this.pending.set(id, { resolve: settleOk, reject: settleErr });
+
+      if (timeoutMs) {
+        to = setTimeout(() => {
+          this.pending.delete(id);
+          this.state = "unavailable";
+          this.lastFailAt = Date.now();
+          settleErr(
+            new ChannelUnavailableError("TIMEOUT", { code: "TIMEOUT" })
+          );
+        }, timeoutMs);
+      }
 
       // отправляем фрейм
       try {
@@ -483,6 +525,7 @@ export class WsChannel extends Channel {
       } catch (e) {
         // если отправка не удалась — снимаем ожидание и считаем транспортной ошибкой
         this.pending.delete(id);
+        if (to) clearTimeout(to);
         this.state = "unavailable";
         this.lastFailAt = Date.now();
         reject(

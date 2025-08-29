@@ -1,9 +1,7 @@
-// Словарь: имя события -> тип его payload
 export type EventMap = Record<string, unknown>;
 type Handler<T> = (payload: T) => void;
 
 export class EventEmitter<Events extends EventMap> {
-  // для каждого события держим свой Set хендлеров нужного типа
   private listeners: { [K in keyof Events]?: Set<Handler<Events[K]>> } = {};
 
   on<K extends keyof Events>(

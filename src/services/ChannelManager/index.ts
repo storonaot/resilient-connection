@@ -68,6 +68,12 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   private recheckTimers = new Map<ChannelID, ReturnType<typeof setTimeout>>();
   private recheckDelays = new Map<ChannelID, number>();
   private readonly recheckCfg = { initialMs: 5000, factor: 2, maxMs: 60000 };
+  private readonly failoverCfg = {
+    cooldownMs: 15000,
+    maxProbes: 3,
+    preferNextAfterFailure: true, // ← начинаем с «следующего после упавшего»
+  };
+  private cooldownUntil = new Map<ChannelID, number>();
 
   // офлайн
   private offline = false;
@@ -148,6 +154,10 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.log("warn", "transport fail on active → failover", active, error);
         await this.safeWsFailureDisconnect(active);
         this.activeId = null;
+        this.cooldownUntil.set(
+          active.id,
+          Date.now() + this.failoverCfg.cooldownMs
+        );
         this.emitSnapshot();
         this.scheduleRecheck(active);
 
@@ -214,20 +224,33 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     init?: ReqInit,
     skipId?: Nullable<ChannelID>
   ): Promise<T> {
+    let probes = 0; // лимит попыток за один фейловер
+
     for (const channel of this.channels) {
       if (skipId != null && skipId === channel.id) continue;
+      if (this.isCoolingDown(channel.id)) {
+        this.log("info", "skip due to cooldown", channel);
+        continue;
+      }
+
+      if (++probes > this.failoverCfg.maxProbes) break;
 
       this.emitRequest("probing", channel.id);
       this.log("info", "connect: probing…", channel, undefined, "probe");
 
       try {
-        await channel.connect(); // активный здесь НЕ назначаем
+        await channel.connect();
         this.log("info", "connect: ok", channel, undefined, "connected");
       } catch (err) {
         await this.safeWsFailureDisconnect(channel);
         this.emitSnapshot();
         this.log("error", "connect: transport fail", channel, err, "fail");
         this.scheduleRecheck(channel);
+        // транспортный фейл канала — временно понижаем приоритет
+        this.cooldownUntil.set(
+          channel.id,
+          Date.now() + this.failoverCfg.cooldownMs
+        );
         continue;
       }
 
@@ -253,9 +276,15 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.emitSnapshot();
         this.log("error", "request transport fail", channel, error, "fail");
         this.scheduleRecheck(channel);
+        // также понижаем приоритет этого канала
+        this.cooldownUntil.set(
+          channel.id,
+          Date.now() + this.failoverCfg.cooldownMs
+        );
         continue;
       }
     }
+
     this.log("error", "no channel available");
     throw new ChannelUnavailableError("NO_CHANNEL");
   }
@@ -322,14 +351,13 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   }
 
   private scheduleRecheck(channel: Channel, immediate = false): void {
+    if (this.offline) return;
     if (this.recheckTimers.has(channel.id)) return;
     const prev =
       this.recheckDelays.get(channel.id) ?? this.recheckCfg.initialMs;
     const base = immediate ? 0 : prev;
     const delay = Math.max(0, Math.min(this.recheckCfg.maxMs, base));
-
     this.log("info", `health: schedule in ${delay}ms`, channel);
-    if (this.offline) return;
     const t = setTimeout(() => this.attemptRecheck(channel.id), delay);
     this.recheckTimers.set(channel.id, t);
   }
@@ -367,7 +395,6 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         prev * this.recheckCfg.factor
       );
       this.recheckDelays.set(channelId, next);
-      this.recheckDelays.set(channelId, next);
 
       this.emit("channels:health", { phase: "fail", channelId });
       this.log(
@@ -396,6 +423,11 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.scheduleRecheck(it, /* immediate */ true);
       }
     }
+  }
+
+  private isCoolingDown(id: ChannelID): boolean {
+    const until = this.cooldownUntil.get(id);
+    return until != null && Date.now() < until;
   }
 
   public async forceFail(channelId: ChannelID): Promise<void> {
@@ -509,7 +541,18 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     wasClean?: boolean;
   }): Promise<void> {
     if (sig.type === "network-down") {
-      await this.goOffline();
+      const isBrowserOffline =
+        typeof navigator !== "undefined" &&
+        "onLine" in navigator &&
+        !navigator.onLine;
+      const hardWsDown = sig.code === 1006; // только 1006 считаем потерей сети
+
+      if (isBrowserOffline || hardWsDown) {
+        await this.goOffline();
+      } else {
+        // не считаем это оффлайном — пусть обычный фейловер обработает
+        this.log("info", `ws down code=${sig.code} (not offline)`);
+      }
     } else {
       await this.goOnline();
     }

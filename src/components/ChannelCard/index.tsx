@@ -1,4 +1,3 @@
-// ui/ChannelCard.tsx
 import { ChannelSnapshotItem } from "@/services/ChannelManager";
 import { ChannelID, ChannelState } from "@/services/Channels";
 import type { FC } from "react";

@@ -1,36 +1,172 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+resilient-connection-ui — отказоустойчивый сервис каналов связи
 
-## Getting Started
+кратко
 
-First, run the development server:
+- цель: обеспечить непрерывную доставку данных при сбоях отдельных каналов
+- подход: централизованный менеджер каналов, который выбирает активный, умеет фейловер, реанимацию, возврат к более приоритетному каналу и отложенное переключение
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
+как запустить проект
+
+1. требования
+
+   - node 20+ (рекомендовано lts)
+   - pnpm (в package.json задано packageManager: pnpm)
+
+2. установка и запуск dev-сервера
+
+```
+pnpm i
 pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+приложение поднимется на [http://localhost:3000](http://localhost:3000)
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+3. сборка и запуск
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```
+pnpm build
+pnpm start
+```
 
-## Learn More
+4. тесты
 
-To learn more about Next.js, take a look at the following resources:
+```
+pnpm test        # однократный прогон (vitest run)
+pnpm test:watch  # watch-режим
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+полезные подсказки для vitest и таймеров
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- если в тесте нужно сдвинуть только ближайший таймер (не все), используйте
 
-## Deploy on Vercel
+```
+await vi.advanceTimersToNextTimerAsync()
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- если нужно сдвинуть время на n миллисекунд
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```
+await vi.advanceTimersByTimeAsync(n)
+```
+
+что реализовано
+
+- приоритетная очередь каналов (порядок в конфиге определяет приоритет)
+- автоматический фейловер при ошибке активного канала
+- cooldown и экспоненциальный backoff для провалившихся каналов
+- периодические перепроверки недоступных каналов (recheck)
+- обработка ws-сигналов транспорта (up/down) без зависимости от instanceof
+- preemption (возврат к более приоритетному) в двух режимах
+
+  - immediate: мгновенное переключение, если нет активных запросов
+  - deferred: если есть активные или критичные запросы, переключение откладывается до их завершения
+
+- типобезопасные события менеджера: activeChanged, channelState, error, probeTry/probeResult, bufferQueued/bufferFlushed (события для буфера зарезервированы)
+- снапшоты состояния для ui (включая lastOkAt/lastFailAt/latency)
+- лог-стрим с фазами probe/connected/fail/switch/end/misc
+- базовый ui для наблюдения и ручных сценариев (демо)
+
+что не реализовано или частично
+
+- буферизация запросов на время отсутствия доступных каналов и на время свитча
+- явное пользовательское уведомление в ui при отсутствии каналов (сейчас только ошибки)
+- ручное переключение makeActive(id) из ui как поддерживаемый сценарий
+- heartbeat/healthcheck при простое (http head/ping, ws echo)
+- приоритеты как веса (сейчас только порядок списка)
+- наведение порядка и рефакторинг первой итерации (части кода выглядят черновыми и требуют добиливания)
+- расширенное покрытие тестами (буфер, ручной выбор, offline→online)
+
+выбранная модель статусов и почему так
+
+- задание перечисляет состояния idle / connected / unavailable. в реализации статус connected сознательно не используется как источник истины
+- решение: активным каналом управляет только менеджер. сами каналы не выставляют свой «connected» и не конкурируют за активность
+- каналы отвечают за свой транспорт (connect, disconnect, ошибки, таймауты) и отдают сигналы/ошибки наружу; менеджер преобразует это в выбор активного и глобальный статус
+  почему это лучше
+- один источник истины для активного канала исключает рассинхрон: нет ситуации, когда канал считает себя connected, а менеджер уже переключился
+- проще гарантировать атомарность переключений под локом выбора и корректно откладывать preemption при активных запросах
+- каналы остаются изолированными и переиспользуемыми: они не знают о приоритетах и политике свитча
+
+алгоритмы, как это работает
+выбор активного канала
+
+- при старте выбирается первый доступный по приоритету
+  фейловер
+- при ошибке запроса или ws-down активный канал уходит в cooldown
+- менеджер ищет следующий доступный и переключается, пропуская охлаждающиеся
+  реанимация и перепроверка
+- недоступные каналы периодически пробуются по backoff, успешная проверка снимает из cooldown
+  preemption (возврат к более приоритетному)
+- если более приоритетный канал «ожил»
+
+  - immediate: переключаемся сразу, если нет активных или отложенных критичных запросов
+  - deferred: помечаем pendingPreemptTo и выполняем переключение в finally последнего запроса
+    снимки и события
+
+- каждый значимый шаг эмитит снапшот и события для ui/логов
+
+схема архитектуры (упрощённо)
+
+ascii
+
+```text
+┌──────────────────────────┐       subscribe/on(...)       ┌───────────────────────┐
+│ UI (компоненты/страницы) │ <──────────────────────────── │  EventEmitter внутри  │
+│ - рисует список каналов   │                              │  ConnectionManager    │
+│   и их статусы            │           emit(...)          └───────── ▲ ───────────┘
+│ - вызывает методы         │   channel:state / manager:*             │
+│   менеджера               │                                         │ emits
+└─────────────┬─────────────┘                                         │
+              │ commands                                              │
+              v                                                       │
+┌─────────────────────────────────────────────────────────────────────┴───────────────┐
+│                           ConnectionManager (менеджер)                              │
+│ - channels: Map<ID, Channel>                                                        │
+│ - activeId: ID                                                                      │
+│ - request(path, opts) → ходит в активный канал                                      │
+│ - makeActive(id) → делает канал активным                                            │
+│ - handleChannelDown(id, err) → помечает канал упавшим, выбирает следующий idle      │
+│ - getSnapshot() → отдать UI текущее состояние всех каналов                          │
+└───────────┬───────────────────────┬───────────────────────────────┬─────────────────┘
+            │ uses                  │ uses                          │ uses
+            v                       v                               v
+   ┌─────────────────┐     ┌─────────────────┐              ┌─────────────────┐
+   │ HttpChannel     │     │ WsChannel       │              │ OtherChannel    │
+   │ state: idle/    │     │ state: idle/    │              │ state: idle/    │
+   │ connected/      │     │ connected/      │              │ connected/      │
+   │ unavailable     │     │ unavailable     │              │ unavailable     │
+   │ connect()       │     │ connect()       │              │ connect()       │
+   │ request(...)    │     │ request(...)    │              │ request(...)    |
+   └─────────────────┘     └─────────────────┘              └─────────────────┘
+```
+
+структура каталогов (важные части)
+
+- src/services/ChannelManager — ядро менеджера, выбор активного, фейловер, recheck, preemption, события, снапшоты, логирование
+- src/services/Channels — базовые и фейковые каналы (http/ws), ошибки, типы
+- tests/\*.spec.ts — юнит-тесты менеджера: приоритеты/фейловер, таймауты, preemption
+
+заметки по качеству кода и плану добиливания
+
+- первая итерация, местами код оставлен «как есть» для скорости; требуется разбор зависимостей, вынос утилит и упрощение ветвлений
+- покрыть буферизацию и ручное переключение тестами, добавить offline→online сценарии и heartbeat
+- добавить destroy() у менеджера (снятие подписок window и ws), выделить конфигурацию recheck/backoff с джиттером
+- в http-классификаторе ошибок явно помечать таймауты от внутреннего AbortController
+
+часто задаваемые вопросы
+
+- почему не используем connected на уровне канала
+  ответ: чтобы избежать раздвоения источника истины и гонок; активным управляет менеджер, каналы лишь сигналят о своём состоянии транспорта
+- что делать, если нет ни одного доступного канала
+  ответ: бросать ChannelUnavailableError("NO_CHANNEL") и одновременно показать пользователю уведомление; при появлении доступного канала запросы можно повторить вручную или через буфер
+
+команды на каждый день
+
+```
+pnpm dev              # локальная разработка
+pnpm test:watch       # быстрая обратная связь по тестам
+pnpm test             # зелёный прогон перед коммитом
+pnpm build && pnpm start
+```
+
+финальное слово
+задание очень крутое, спасибо за него.

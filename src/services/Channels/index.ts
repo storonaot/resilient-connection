@@ -24,6 +24,7 @@ export type ReqInit = {
   headers?: Record<string, string>;
   body?: unknown;
   timeoutMs?: number;
+  switchPolicy?: "immediate" | "deferred";
 };
 
 type ChannelOptions = {

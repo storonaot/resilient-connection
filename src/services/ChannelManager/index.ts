@@ -80,6 +80,12 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   private offline = false;
   private netListenersAttached = false;
 
+  // приоритеты
+  private activeRequests = 0;
+  private deferredInFlight = 0;
+  private pendingPreemptTo: Nullable<ChannelID> = null;
+  private preferHigherPriority = true;
+
   constructor(channels: Channel[]) {
     super();
     if (!Array.isArray(channels) || channels.length === 0) {
@@ -123,9 +129,15 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       this.log("warn", "request while OFFLINE");
       throw new ChannelUnavailableError("OFFLINE", { code: "OFFLINE" });
     }
+
+    // приоритеты
+    const policy = init?.switchPolicy ?? "immediate";
+    const isDeferred = policy === "deferred";
+    this.activeRequests++;
+    if (isDeferred) this.deferredInFlight++;
+
     const currentActive =
       this.activeId != null ? this.byId.get(this.activeId)! : null;
-
     this.emitRequest("start", this.activeId);
     this.log("info", `request start: ${String(path)}`, currentActive);
 
@@ -174,10 +186,18 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         );
       }
     } finally {
+      // снимаем счётчики и пытаемся выполнить отложенный свитч
+      if (isDeferred)
+        this.deferredInFlight = Math.max(0, this.deferredInFlight - 1);
+      this.activeRequests = Math.max(0, this.activeRequests - 1);
+
       const after =
         this.activeId != null ? this.byId.get(this.activeId)! : null;
       this.emitRequest("end", this.activeId);
       this.log("info", "request end", after);
+
+      // окно освободилось? — пора выполнить отложенный preemption
+      this.maybeRunPendingPreemption(); // [ADDED SIMPLE]
     }
   }
 
@@ -398,6 +418,24 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       this.emit("channels:health", { phase: "ok", channelId });
       this.log("info", "health: ok", channel, undefined, "connected");
 
+      //  если этот канал приоритетнее активного, готовим preemption
+      if (
+        this.preferHigherPriority &&
+        this.activeId &&
+        this.isHigherPriority(channelId, this.activeId)
+      ) {
+        if (this.activeRequests === 0 && this.deferredInFlight === 0) {
+          // можно сразу переключиться
+          this.preemptTo(channelId).catch((e) =>
+            this.log("warn", "preempt now failed", channel, e, "fail")
+          );
+        } else {
+          // отложим до окна простоя
+          this.pendingPreemptTo = channelId;
+          this.log("info", "preempt: deferred (busy/critical)", channel);
+        }
+      }
+
       // успех — сброс бэкоффа
       this.recheckDelays.delete(channelId);
       this.clearRecheck(channelId);
@@ -442,6 +480,70 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   private isCoolingDown(id: ChannelID): boolean {
     const until = this.cooldownUntil.get(id);
     return until != null && Date.now() < until;
+  }
+
+  private getPriority(id: ChannelID): number {
+    return this.channels.findIndex((c) => c.id === id);
+  }
+
+  private isHigherPriority(a: ChannelID, b: ChannelID): boolean {
+    const ia = this.getPriority(a);
+    const ib = this.getPriority(b);
+    return ia >= 0 && ib >= 0 && ia < ib;
+  }
+
+  // [ADDED SIMPLE] — выполнить отложенный preemption, если окно свободно
+  private maybeRunPendingPreemption(): void {
+    if (!this.pendingPreemptTo) return;
+    if (this.activeRequests > 0 || this.deferredInFlight > 0) return;
+    const target = this.pendingPreemptTo;
+    this.pendingPreemptTo = null;
+    this.preemptTo(target).catch((e) => {
+      const ch = this.byId.get(target);
+      this.log("warn", "preempt switch failed", ch ?? null, e, "fail");
+    });
+  }
+
+  // простое переключение на целевой канал (под локом выбора)
+  private async preemptTo(targetId: ChannelID): Promise<void> {
+    await this.withSelectionLock(async () => {
+      if (this.offline) return;
+
+      const target = this.byId.get(targetId);
+      if (!target) return;
+
+      // если уже активен этот же — ничего не делаем
+      if (this.activeId === targetId) return;
+
+      // убедимся, что таргет действительно жив (на всякий)
+      try {
+        await target.connect();
+      } catch (err) {
+        this.log(
+          "warn",
+          "preempt: target connect failed, will recheck",
+          target,
+          err,
+          "fail"
+        );
+        this.scheduleRecheck(target);
+        return;
+      }
+
+      // мягко закрыть WS у текущего активного
+      const current = this.activeId ? this.byId.get(this.activeId)! : null;
+      if (current) await this.safeWsFailureDisconnect(current);
+
+      this.activeId = target.id;
+      this.emitSnapshot();
+      this.log(
+        "info",
+        "preempt: switched to higher priority",
+        target,
+        undefined,
+        "switch"
+      );
+    });
   }
 
   public async forceFail(channelId: ChannelID): Promise<void> {
@@ -533,7 +635,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     }
 
     // уведомления
-    // this.emit("channels:network", { status: "offline", timestamp: now });
+    this.emit("channels:network", { status: "offline", timestamp: now });
     this.emitSnapshot();
     this.log("warn", "network: offline");
   }
@@ -543,7 +645,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     this.offline = false;
 
     const now = Date.now();
-    // this.emit("channels:network", { status: "online", timestamp: now });
+    this.emit("channels:network", { status: "online", timestamp: now });
     this.log("info", "network: online");
 
     // мгновенная перепроверка недоступных
@@ -633,9 +735,3 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     };
   }
 }
-
-// и таймауты
-// отложенные
-
-// тесты
-// привести в порядок код

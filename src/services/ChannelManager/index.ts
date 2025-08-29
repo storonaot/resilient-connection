@@ -161,6 +161,11 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.emitSnapshot();
         this.scheduleRecheck(active);
 
+        this.cooldownUntil.set(
+          active.id,
+          Date.now() + this.failoverCfg.cooldownMs
+        );
+
         return await this.failoverAndRequest<T>(
           path,
           init,
@@ -224,15 +229,13 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     init?: ReqInit,
     skipId?: Nullable<ChannelID>
   ): Promise<T> {
-    let probes = 0; // лимит попыток за один фейловер
-
-    for (const channel of this.channels) {
-      if (skipId != null && skipId === channel.id) continue;
+    let probes = 0;
+    for (const channel of this.channelOrder(skipId)) {
+      if (skipId != null && channel.id === skipId) continue;
       if (this.isCoolingDown(channel.id)) {
         this.log("info", "skip due to cooldown", channel);
         continue;
       }
-
       if (++probes > this.failoverCfg.maxProbes) break;
 
       this.emitRequest("probing", channel.id);
@@ -246,7 +249,6 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.emitSnapshot();
         this.log("error", "connect: transport fail", channel, err, "fail");
         this.scheduleRecheck(channel);
-        // транспортный фейл канала — временно понижаем приоритет
         this.cooldownUntil.set(
           channel.id,
           Date.now() + this.failoverCfg.cooldownMs
@@ -276,7 +278,6 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.emitSnapshot();
         this.log("error", "request transport fail", channel, error, "fail");
         this.scheduleRecheck(channel);
-        // также понижаем приоритет этого канала
         this.cooldownUntil.set(
           channel.id,
           Date.now() + this.failoverCfg.cooldownMs
@@ -290,29 +291,41 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   }
 
   private async pickActive(skipId: Nullable<ChannelID>): Promise<void> {
-    for (const channel of this.channels) {
+    let probes = 0;
+    for (const channel of this.channelOrder(skipId)) {
       if (skipId != null && channel.id === skipId) continue;
+      if (this.isCoolingDown(channel.id)) {
+        this.log("info", "skip due to cooldown", channel);
+        continue;
+      }
+      if (++probes > this.failoverCfg.maxProbes) break;
 
       this.emitRequest("probing", channel.id);
       this.log("info", "connect: probing…", channel, undefined, "probe");
 
       try {
-        await channel.connect(); // активный здесь НЕ назначаем по договорённости?
+        await channel.connect();
         this.log("info", "connect: ok", channel, undefined, "connected");
       } catch (err) {
         await this.safeWsFailureDisconnect(channel);
         this.emitSnapshot();
         this.log("error", "connect: transport fail", channel, err, "fail");
+        this.scheduleRecheck(channel);
+        this.cooldownUntil.set(
+          channel.id,
+          Date.now() + this.failoverCfg.cooldownMs
+        );
         continue;
       }
 
-      // назначаем активный и фиксируем снапшот
+      // назначаем активный
       this.activeId = channel.id;
       this.emitSnapshot();
       this.emitRequest("connected", channel.id);
       this.log("info", "active set", channel, undefined, "connected");
       return;
     }
+
     this.log("error", "no channel available");
     throw new ChannelUnavailableError("NO_CHANNEL");
   }
@@ -471,6 +484,20 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         }
       });
     }
+  }
+
+  private channelOrder(
+    startAfter?: Nullable<ChannelID>
+  ): ReadonlyArray<Channel> {
+    if (!this.failoverCfg.preferNextAfterFailure || startAfter == null)
+      return this.channels;
+    const idx = this.channels.findIndex((c) => c.id === startAfter);
+    if (idx < 0) return this.channels;
+    // начинаем с «следующего» и обходим по кругу
+    return [
+      ...this.channels.slice(idx + 1),
+      ...this.channels.slice(0, idx + 1),
+    ];
   }
 
   private async goOffline(): Promise<void> {

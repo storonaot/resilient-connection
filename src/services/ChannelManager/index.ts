@@ -230,9 +230,38 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     throw new ChannelUnavailableError("NO_CHANNEL");
   }
 
+  private async pickActive(skipId: Nullable<ChannelID>): Promise<void> {
+    for (const channel of this.channels) {
+      if (skipId != null && channel.id === skipId) continue;
+
+      this.emitRequest("probing", channel.id);
+      this.log("info", "connect: probing…", channel, undefined, "probe");
+
+      try {
+        await channel.connect(); // активный здесь НЕ назначаем по договорённости?
+        this.log("info", "connect: ok", channel, undefined, "connected");
+      } catch (err) {
+        await this.safeWsFailureDisconnect(channel);
+        this.emitSnapshot();
+        this.log("error", "connect: transport fail", channel, err, "fail");
+        continue;
+      }
+
+      // назначаем активный и фиксируем снапшот
+      this.activeId = channel.id;
+      this.emitSnapshot();
+      this.emitRequest("connected", channel.id);
+      this.log("info", "active set", channel, undefined, "connected");
+      return;
+    }
+    this.log("error", "no channel available");
+    throw new ChannelUnavailableError("NO_CHANNEL");
+  }
+
   private async safeWsFailureDisconnect(channel: Channel): Promise<void> {
     if (channel.kind === "ws") {
       try {
+        await channel.disconnect?.("failure");
         this.log(
           "warn",
           "ws disconnect(failure)",
@@ -327,7 +356,50 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     this.recheckDelays.delete(channelId);
   }
 
-  emitSnapshot(): void {
+  public async forceFail(channelId: ChannelID): Promise<void> {
+    const ch = this.byId.get(channelId);
+    if (!ch) return;
+
+    this.log("warn", "force fail invoked", ch, undefined, "fail");
+
+    // 1) «уронить» сам канал
+    try {
+      await ch.disconnect?.("failure");
+    } catch (e) {
+      this.log("warn", "force fail disconnect threw", ch, e, "fail");
+    }
+
+    const wasActive = this.activeId === channelId;
+    if (wasActive) {
+      this.activeId = null; // активного больше нет
+      this.emitSnapshot();
+    }
+
+    // 2) поставить на перепроверку (реаниматор)
+    this.scheduleRecheck(ch, /* immediate */ true);
+
+    // 3) если уронили активный — СРАЗУ найти замену (по приоритету)
+    if (wasActive) {
+      await this.withSelectionLock(async () => {
+        if (this.activeId != null) return; // параллельно уже нашли активный
+        try {
+          await this.pickActive(channelId); // пропускаем упавший
+          this.log(
+            "info",
+            "force fail: switched to next available",
+            this.byId.get(this.activeId!)!,
+            undefined,
+            "switch"
+          );
+        } catch (e) {
+          // каналов нет — оставляем activeId = null, UI покажет ошибку при следующем запросе
+          this.log("warn", "force fail: no replacement channel", ch, e, "fail");
+        }
+      });
+    }
+  }
+
+  public emitSnapshot(): void {
     this.emit("channels:snapshot", this.buildSnapshot());
   }
 
@@ -374,3 +446,10 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     };
   }
 }
+
+// нужно предусмотреть кейс когда мы теряем полностью соединение и уходим в оффлайн
+// и таймауты
+// отложенные
+// подхватывать когда мы снова онлайн
+// тесты
+// привести в порядок код

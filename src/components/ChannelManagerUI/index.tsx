@@ -33,8 +33,17 @@ const channels = [
 ];
 
 export const ChannelManagerUI = () => {
-  const { manager, snapshot, busy, probingId, requestingId, logs, clearLogs } =
-    useChannelManager(channels);
+  const {
+    manager,
+    snapshot,
+    busy,
+    probingId,
+    requestingId,
+    logs,
+    clearLogs,
+    checkingIds,
+    dropChannel,
+  } = useChannelManager(channels);
   const [btnBusy, setBtnBusy] = useState(false);
 
   const handleGlobalRequest = async () => {
@@ -125,6 +134,8 @@ export const ChannelManagerUI = () => {
             channel={it}
             isActive={activeId === it.id}
             isLoading={busy && (requestingId === it.id || probingId === it.id)}
+            isChecking={checkingIds.has(it.id)} // ← подсветка проверки
+            onDrop={dropChannel}
           />
         ))}
       </div>

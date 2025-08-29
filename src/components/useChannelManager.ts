@@ -27,8 +27,10 @@ export function useChannelManager(channels: Channel[]) {
   const [busy, setBusy] = useState(false);
   const [probingId, setProbingId] = useState<Nullable<ChannelID>>(null);
   const [requestingId, setRequestingId] = useState<Nullable<ChannelID>>(null);
+  const [checkingIds, setCheckingIds] = useState<Set<ChannelID>>(new Set());
 
   const clearLogs = () => setLogs([]);
+  const dropChannel = (id: ChannelID) => manager.forceFail(id);
 
   useEffect(() => {
     const offSnap = manager.on("channels:snapshot", (snapshot) =>
@@ -59,6 +61,15 @@ export function useChannelManager(channels: Channel[]) {
       setLogs((prev) => [ev, ...prev].slice(0, 200));
     });
 
+    const offHealth = manager.on("channels:health", (e) => {
+      setCheckingIds((prev) => {
+        const next = new Set(prev);
+        if (e.phase === "check") next.add(e.channelId);
+        if (e.phase === "ok" || e.phase === "fail") next.delete(e.channelId);
+        return next;
+      });
+    });
+
     // сразу спросим снапшот
     manager.emitSnapshot();
 
@@ -66,8 +77,19 @@ export function useChannelManager(channels: Channel[]) {
       offSnap();
       offReq();
       offLog();
+      offHealth();
     };
   }, [manager]);
 
-  return { manager, snapshot, busy, probingId, requestingId, logs, clearLogs };
+  return {
+    manager,
+    snapshot,
+    busy,
+    probingId,
+    requestingId,
+    logs,
+    clearLogs,
+    checkingIds,
+    dropChannel,
+  };
 }

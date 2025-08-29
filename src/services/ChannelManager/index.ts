@@ -174,11 +174,6 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.emitSnapshot();
         this.scheduleRecheck(active);
 
-        this.cooldownUntil.set(
-          active.id,
-          Date.now() + this.failoverCfg.cooldownMs
-        );
-
         return await this.failoverAndRequest<T>(
           path,
           init,
@@ -187,8 +182,9 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       }
     } finally {
       // снимаем счётчики и пытаемся выполнить отложенный свитч
-      if (isDeferred)
+      if (isDeferred) {
         this.deferredInFlight = Math.max(0, this.deferredInFlight - 1);
+      }
       this.activeRequests = Math.max(0, this.activeRequests - 1);
 
       const after =
@@ -197,7 +193,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       this.log("info", "request end", after);
 
       // окно освободилось? — пора выполнить отложенный preemption
-      this.maybeRunPendingPreemption(); // [ADDED SIMPLE]
+      await this.maybeRunPendingPreemption();
     }
   }
 
@@ -352,19 +348,25 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   }
 
   private async safeWsFailureDisconnect(channel: Channel): Promise<void> {
-    if (channel.kind === "ws") {
-      try {
-        await channel.disconnect?.("failure");
-        this.log(
-          "warn",
-          "ws disconnect(failure)",
-          channel,
-          undefined,
-          "switch"
-        );
-      } catch (e) {
-        this.log("warn", "ws disconnect(failure) threw", channel, e, "fail");
-      }
+    await this.safeWsDisconnect(channel, "failure");
+  }
+
+  private async safeWsDisconnect(
+    channel: Channel,
+    reason: "failure" | "switch" = "switch"
+  ): Promise<void> {
+    if (channel.kind !== "ws") return;
+    try {
+      await channel.disconnect?.(reason);
+      this.log(
+        "warn",
+        `ws disconnect(${reason})`,
+        channel,
+        undefined,
+        reason === "failure" ? "switch" : "connected"
+      );
+    } catch (e) {
+      this.log("warn", `ws disconnect(${reason}) threw`, channel, e, "fail");
     }
   }
 
@@ -425,12 +427,13 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
         this.isHigherPriority(channelId, this.activeId)
       ) {
         if (this.activeRequests === 0 && this.deferredInFlight === 0) {
-          // можно сразу переключиться
-          this.preemptTo(channelId).catch((e) =>
-            this.log("warn", "preempt now failed", channel, e, "fail")
-          );
+          // ⚠️ ВАЖНО: дождаться переключения, чтобы сразу обновился activeId
+          try {
+            await this.preemptTo(channelId);
+          } catch (e) {
+            this.log("warn", "preempt now failed", channel, e, "fail");
+          }
         } else {
-          // отложим до окна простоя
           this.pendingPreemptTo = channelId;
           this.log("info", "preempt: deferred (busy/critical)", channel);
         }
@@ -493,15 +496,17 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   }
 
   // [ADDED SIMPLE] — выполнить отложенный preemption, если окно свободно
-  private maybeRunPendingPreemption(): void {
+  private async maybeRunPendingPreemption(): Promise<void> {
     if (!this.pendingPreemptTo) return;
     if (this.activeRequests > 0 || this.deferredInFlight > 0) return;
     const target = this.pendingPreemptTo;
     this.pendingPreemptTo = null;
-    this.preemptTo(target).catch((e) => {
+    try {
+      await this.preemptTo(target); // ← ждём свитч
+    } catch (e) {
       const ch = this.byId.get(target);
       this.log("warn", "preempt switch failed", ch ?? null, e, "fail");
-    });
+    }
   }
 
   // простое переключение на целевой канал (под локом выбора)
@@ -512,29 +517,35 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       const target = this.byId.get(targetId);
       if (!target) return;
 
-      // если уже активен этот же — ничего не делаем
       if (this.activeId === targetId) return;
 
-      // убедимся, что таргет действительно жив (на всякий)
-      try {
-        await target.connect();
-      } catch (err) {
+      // NEW: повторная проверка под локом — не переключаемся, если идёт запрос
+      if (this.activeRequests > 0 || this.deferredInFlight > 0) {
+        this.pendingPreemptTo = targetId;
         this.log(
-          "warn",
-          "preempt: target connect failed, will recheck",
-          target,
-          err,
-          "fail"
+          "info",
+          "preempt: deferred (busy/critical, under lock)",
+          target
         );
-        this.scheduleRecheck(target);
         return;
       }
 
-      // мягко закрыть WS у текущего активного
-      const current = this.activeId ? this.byId.get(this.activeId)! : null;
-      if (current) await this.safeWsFailureDisconnect(current);
+      // убедимся, что таргет жив
+      try {
+        await target.connect();
+      } catch (err) {
+        this.log("warn", "preempt target connect failed", target, err, "fail");
+        return;
+      }
+
+      // мягко отключим WS у текущего и переключимся
+      const prev = this.activeId != null ? this.byId.get(this.activeId)! : null;
+      if (prev && prev.kind === "ws") {
+        await this.safeWsFailureDisconnect(prev);
+      }
 
       this.activeId = target.id;
+      this.pendingPreemptTo = null;
       this.emitSnapshot();
       this.log(
         "info",

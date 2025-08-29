@@ -102,6 +102,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       seen.add(ID);
       this.byId.set(ID, channel);
 
+      // TODO: обязательно исправить, так делать нельзя!
       // привязываем сигналы для ws если ушли в онлайн
       if (channel.kind === "ws") {
         (channel as any).onTransportSignal = (sig: TransportSignal) => {

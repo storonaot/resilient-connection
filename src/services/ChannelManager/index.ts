@@ -58,7 +58,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   private activeId: Nullable<ChannelID> = null;
 
   // лок на выбор активного (общий промис для всех параллельных запросов)
-  private selecting: Nullable<Promise<void>>;
+  private selecting: Nullable<Promise<void>> = null;
 
   constructor(channels: Channel[]) {
     super();
@@ -78,6 +78,7 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     }
   }
 
+  // ✅ заменить тело request() на это (остальные логи/emit оставляем как у тебя)
   async request<T>(path: ReqPath, init?: ReqInit): Promise<T> {
     const currentActive =
       this.activeId != null ? this.byId.get(this.activeId)! : null;
@@ -86,26 +87,12 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     this.log("info", `request start: ${String(path)}`, currentActive);
 
     try {
-      // 1) активного нет — перебираем каналы до успеха
+      // 1) активного нет — единый путь через failoverAndRequest (под локом)
       if (this.activeId == null) {
-        return await this.withSelectionLock(async () => {
-          // повторная проверка после ожидания: возможно, другой запрос уже выбрал активный
-          if (this.activeId != null) {
-            const activeNow = this.byId.get(this.activeId)!;
-            this.emitRequest("connected", activeNow.id);
-            this.log("info", "using active channel (after wait)", activeNow);
-            const res = await activeNow.request<T>(path, init);
-            this.log("info", "request ok", activeNow, {
-              latencyMs: activeNow.lastLatencyMs,
-            });
-            return res;
-          }
-          // выбора ещё нет — запускаем ПЕРЕБОР КАНАЛОВ С ЗАПРОСОМ (по ТЗ)
-          return await this.tryAcrossChannels<T>(path, init, { skipId: null });
-        });
+        return await this.failoverAndRequest<T>(path, init, /* skipId */ null);
       }
 
-      // 2) есть активный — пробуем его
+      // 2) есть активный — пробуем без лока (не блокируем быстрые кейсы)
       const active = this.byId.get(this.activeId)!;
       this.emitRequest("connected", active.id);
       this.log("info", "using active channel", active);
@@ -121,30 +108,17 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
           this.log("warn", "business error", active, error);
           throw error;
         }
-        // транспортный сбой → снимаем активный и перебираем остальные
+        // транспортная ошибка активного → снимаем и уходим в общий путь под локом
         this.log("warn", "transport fail on active → failover", active, error);
         await this.safeWsFailureDisconnect(active);
-        const failedId = active.id;
         this.activeId = null;
         this.emitSnapshot();
 
-        return await this.withSelectionLock(async () => {
-          // вдруг пока ждали кто-то уже нашёл новый активный
-          if (this.activeId != null && this.activeId !== failedId) {
-            const activeNow = this.byId.get(this.activeId)!;
-            this.emitRequest("connected", activeNow.id);
-            this.log("info", "retry via active (after wait)", activeNow);
-            const res = await activeNow.request<T>(path, init);
-            this.log("info", "request ok", activeNow, {
-              latencyMs: activeNow.lastLatencyMs,
-            });
-            return res;
-          }
-          // иначе — сами идём по списку, пропуская упавший
-          return await this.tryAcrossChannels<T>(path, init, {
-            skipId: failedId,
-          });
-        });
+        return await this.failoverAndRequest<T>(
+          path,
+          init,
+          active.id /* skipId */
+        );
       }
     } finally {
       const after =
@@ -152,6 +126,52 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       this.emitRequest("end", this.activeId);
       this.log("info", "request end", after);
     }
+  }
+
+  private async failoverAndRequest<T>(
+    path: ReqPath,
+    init: ReqInit | undefined,
+    skipId: Nullable<ChannelID>
+  ): Promise<T> {
+    return this.withSelectionLock<T>(async () => {
+      // после ожидания лока вдруг активный уже появился (или сменился)
+      if (
+        this.activeId != null &&
+        (skipId == null || this.activeId !== skipId)
+      ) {
+        const activeNow = this.byId.get(this.activeId)!;
+        this.emitRequest("connected", activeNow.id);
+        this.log("info", "using active channel (after wait)", activeNow);
+        try {
+          const res = await activeNow.request<T>(path, init);
+          this.log("info", "request ok", activeNow, {
+            latencyMs: activeNow.lastLatencyMs,
+          });
+          return res;
+        } catch (error) {
+          if (!isChannelUnavailableError(error)) {
+            this.log("warn", "business error (after wait)", activeNow, error);
+            throw error;
+          }
+          // транспортный — снимем активный и пойдём перебирать
+          this.log(
+            "warn",
+            "transport fail on active (under lock)",
+            activeNow,
+            error
+          );
+          await this.safeWsFailureDisconnect(activeNow);
+          this.activeId = null;
+          this.emitSnapshot();
+          skipId = activeNow.id;
+        }
+      }
+
+      // перебор каналов до успеха (пропуская skipId)
+      return await this.tryAcrossChannels<T>(path, init, {
+        skipId: skipId ?? null,
+      });
+    });
   }
 
   private async tryAcrossChannels<T>(

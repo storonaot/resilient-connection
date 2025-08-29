@@ -1,4 +1,4 @@
-import { Nullable } from "@/arch/services/types";
+import { Nullable } from "@/utility-types";
 import { ChannelSnapshotItem } from "@/services/ChannelManager";
 import type { FC } from "react";
 

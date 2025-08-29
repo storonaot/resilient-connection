@@ -5,7 +5,7 @@ import {
   ChannelsSnapshot,
 } from "@/services/ChannelManager";
 import { Channel, ChannelID } from "@/services/Channels";
-import { Nullable } from "@/arch/services/types";
+import { Nullable } from "@/utility-types";
 
 export function useChannelManager(channels: Channel[]) {
   const manager = useMemo(() => new ChannelManager(channels), []);

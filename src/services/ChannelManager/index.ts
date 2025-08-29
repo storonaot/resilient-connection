@@ -1,4 +1,3 @@
-import { Nullable } from "@/arch/services/types";
 import {
   Channel,
   ChannelID,
@@ -6,12 +5,14 @@ import {
   ChannelState,
   ReqInit,
   ReqPath,
+  TransportSignal,
 } from "../Channels";
 import { EventEmitter } from "../EventEmitter";
 import {
   ChannelUnavailableError,
   isChannelUnavailableError,
 } from "../Channels/errors";
+import { Nullable } from "@/utility-types";
 
 export type ChannelSnapshotItem = {
   id: ChannelID;
@@ -96,8 +97,8 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       this.byId.set(ID, channel);
 
       // привязываем сигналы для ws если ушли в онлайн
-      if (channel.kind === "ws" && "onTransportSignal" in (channel as any)) {
-        (channel as any).onTransportSignal = (sig: any) => {
+      if (channel.kind === "ws") {
+        (channel as any).onTransportSignal = (sig: TransportSignal) => {
           this.handleWsTransportSignal(sig);
         };
       }

@@ -142,16 +142,21 @@ describe("ChannelManager", () => {
 
     const m = new ChannelManager([A as any, B as any]);
 
-    await m.request("/x").catch(() => undefined);
-    expect((m as any).activeId).toBe("B");
-    expect(A.state).toBe("unavailable");
-
+    // ⚠️ сначала конфиг реаниматора, потом — падение и планирование
     (m as any).recheckCfg.initialMs = 50;
     (m as any).recheckCfg.maxMs = 50;
 
-    A.connectPlan = ["ok"]; // следующий connect пройдёт
+    await m.request("/x").catch(() => undefined);
 
-    vi.advanceTimersByTime(60); // сработает attemptRecheck
+    expect((m as any).activeId).toBe("B");
+    expect(A.state).toBe("unavailable");
+
+    // следующий connect A должен пройти
+    A.connectPlan = ["ok"];
+
+    // дожидаемся срабатывания таймера и async-части обработчика
+    await vi.advanceTimersByTimeAsync(60);
+
     expect(A.state).toBe("idle");
   });
 

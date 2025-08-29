@@ -57,6 +57,9 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
   private byId = new Map<ChannelID, Channel>();
   private activeId: Nullable<ChannelID> = null;
 
+  // лок на выбор активного (общий промис для всех параллельных запросов)
+  private selecting: Nullable<Promise<void>>;
+
   constructor(channels: Channel[]) {
     super();
     if (!Array.isArray(channels) || channels.length === 0) {
@@ -83,9 +86,23 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     this.log("info", `request start: ${String(path)}`, currentActive);
 
     try {
-      // 1) активного нет — выбираем по приоритету и делаем запрос
+      // 1) активного нет — перебираем каналы до успеха
       if (this.activeId == null) {
-        return await this.tryAcrossChannels<T>(path, init, { skipId: null });
+        return await this.withSelectionLock(async () => {
+          // повторная проверка после ожидания: возможно, другой запрос уже выбрал активный
+          if (this.activeId != null) {
+            const activeNow = this.byId.get(this.activeId)!;
+            this.emitRequest("connected", activeNow.id);
+            this.log("info", "using active channel (after wait)", activeNow);
+            const res = await activeNow.request<T>(path, init);
+            this.log("info", "request ok", activeNow, {
+              latencyMs: activeNow.lastLatencyMs,
+            });
+            return res;
+          }
+          // выбора ещё нет — запускаем ПЕРЕБОР КАНАЛОВ С ЗАПРОСОМ (по ТЗ)
+          return await this.tryAcrossChannels<T>(path, init, { skipId: null });
+        });
       }
 
       // 2) есть активный — пробуем его
@@ -104,15 +121,29 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
           this.log("warn", "business error", active, error);
           throw error;
         }
-        // транспортный сбой → фейловер
+        // транспортный сбой → снимаем активный и перебираем остальные
         this.log("warn", "transport fail on active → failover", active, error);
         await this.safeWsFailureDisconnect(active);
+        const failedId = active.id;
         this.activeId = null;
         this.emitSnapshot();
 
-        // важно: пропускаем упавший канал в текущем запросе
-        return await this.tryAcrossChannels<T>(path, init, {
-          skipId: active.id,
+        return await this.withSelectionLock(async () => {
+          // вдруг пока ждали кто-то уже нашёл новый активный
+          if (this.activeId != null && this.activeId !== failedId) {
+            const activeNow = this.byId.get(this.activeId)!;
+            this.emitRequest("connected", activeNow.id);
+            this.log("info", "retry via active (after wait)", activeNow);
+            const res = await activeNow.request<T>(path, init);
+            this.log("info", "request ok", activeNow, {
+              latencyMs: activeNow.lastLatencyMs,
+            });
+            return res;
+          }
+          // иначе — сами идём по списку, пропуская упавший
+          return await this.tryAcrossChannels<T>(path, init, {
+            skipId: failedId,
+          });
         });
       }
     } finally {
@@ -170,6 +201,34 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
     throw new ChannelUnavailableError("NO_CHANNEL");
   }
 
+  private async pickActive(skipId: Nullable<ChannelID>): Promise<void> {
+    for (const ch of this.channels) {
+      if (skipId != null && ch.id === skipId) continue;
+
+      this.emitRequest("probing", ch.id);
+      this.log("info", "connect: probing…", ch, undefined, "probe");
+
+      try {
+        await ch.connect(); // активный здесь НЕ назначаем по договорённости?
+        this.log("info", "connect: ok", ch, undefined, "connected");
+      } catch (err) {
+        await this.safeWsFailureDisconnect(ch);
+        this.emitSnapshot();
+        this.log("error", "connect: transport fail", ch, err, "fail");
+        continue;
+      }
+
+      // назначаем активный и фиксируем снапшот
+      this.activeId = ch.id;
+      this.emitSnapshot();
+      this.emitRequest("connected", ch.id);
+      this.log("info", "active set", ch, undefined, "connected");
+      return;
+    }
+    this.log("error", "no channel available");
+    throw new ChannelUnavailableError("NO_CHANNEL");
+  }
+
   private async safeWsFailureDisconnect(ch: Channel): Promise<void> {
     if (ch.kind === "ws") {
       try {
@@ -178,6 +237,21 @@ export class ChannelManager extends EventEmitter<ManagerEvents> {
       } catch (e) {
         this.log("warn", "ws disconnect(failure) threw", ch, e, "fail");
       }
+    }
+  }
+
+  private async withSelectionLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.selecting) {
+      await this.selecting; // уже кто-то выбирает — дождёмся
+      return await fn(); // после выбора просто выполняем свою логику
+    }
+    let resolveLock!: () => void;
+    this.selecting = new Promise<void>((r) => (resolveLock = r));
+    try {
+      return await fn(); // мы — «владельцы» лока
+    } finally {
+      resolveLock(); // снять лок
+      this.selecting = null;
     }
   }
 
